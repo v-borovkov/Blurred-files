@@ -125,7 +125,7 @@ jobs:
       - name: Install Tumbleweed Build Dependencies
         run: |
           zypper --non-interactive refresh
-          zypper --non-interactive install -y \
+          zypper --non-interactive install --oldpackage -y \
             gcc \
             make \
             pkgconf-pkg-config \
