@@ -1408,3 +1408,35 @@ progressbar.file-op-progressbar progress {
     border-radius: 999px;
     min-height: 7px;
 }
+
+/* --- XDG Portal Chooser Footer & Aligned Action Buttons --- */
+.portal-footer-bar {
+    margin: 4px 16px 6px 16px;
+    padding: 4px 0;
+}
+
+button.portal-btn-cancel, button.portal-btn-open {
+    min-height: 32px;
+    padding: 4px 18px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 700;
+}
+
+button.portal-btn-cancel {
+    color: #e6ebf5;
+    background-color: rgba(58, 66, 84, 0.85);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+}
+
+button.portal-btn-cancel:hover {
+    background-color: rgba(74, 84, 106, 0.95);
+    border-color: rgba(255, 255, 255, 0.28);
+}
+
+button.portal-btn-open {
+    color: #ffffff;
+    background-image: linear-gradient(135deg, @accent_start 0%, @accent_mid 60%, @accent_end 100%);
+    border: 1px solid @accent_start;
+    box-shadow: 0 2px 8px @accent_glow;
+}

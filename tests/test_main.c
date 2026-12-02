@@ -1008,6 +1008,24 @@ static void test_portal_chooser_smoke(TestFixture *fix, gconstpointer user_data)
     pump_events_ms(20);
 }
 
+static void test_portal_open_and_confirm(TestFixture *fix, gconstpointer user_data)
+{
+    (void)user_data;
+    char *sample = g_build_filename(fix->work_dir, "portal_pick.png", NULL);
+    g_file_set_contents(sample, "PNG", 3, NULL);
+
+    GtkWidget *w = open_portal_chooser_dialog(NULL, "Open Image", fix->work_dir, NULL, FALSE, FALSE, FALSE, NULL);
+    g_assert_nonnull(w);
+    AppState *ps = g_object_get_data(G_OBJECT(w), "app-state");
+    g_assert_nonnull(ps);
+    g_assert_true(ps->is_portal_chooser);
+    pump_events_ms(40);
+
+    portal_confirm_selected_file(ps, sample);
+    pump_events_ms(20);
+    g_free(sample);
+}
+
 int main(int argc, char **argv)
 {
     g_mkdir_with_parents(g_get_user_cache_dir(), 0755);
@@ -1057,6 +1075,7 @@ int main(int argc, char **argv)
     g_test_add("/ui/build_file_grid_overlay", TestFixture, NULL, fixture_setup, test_build_file_grid_overlay, fixture_teardown);
     g_test_add("/ui/progress_bar_show_hide", TestFixture, NULL, fixture_setup, test_progress_bar_show_hide, fixture_teardown);
     g_test_add("/ui/portal_chooser_smoke", TestFixture, NULL, fixture_setup, test_portal_chooser_smoke, fixture_teardown);
+    g_test_add("/ui/portal_open_and_confirm", TestFixture, NULL, fixture_setup, test_portal_open_and_confirm, fixture_teardown);
     g_test_add_func("/ui/cairo_squircle_render", test_cairo_squircle_render);
     int res = g_test_run();
     remove_dir_recursive(base_tmp);

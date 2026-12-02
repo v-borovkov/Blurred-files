@@ -38,6 +38,32 @@ static void finish_portal_response(PortalChooserCtx *ctx, guint32 response_code,
         gtk_window_destroy(GTK_WINDOW(ctx->window));
 }
 
+void portal_confirm_selected_file(AppState *state, const char *file_path)
+{
+    if (!state || !state->window)
+        return;
+    PortalChooserCtx *ctx = g_object_get_data(G_OBJECT(state->window), "portal-ctx");
+    if (!ctx)
+        return;
+    if (ctx->is_save && ctx->filename_entry && file_path)
+    {
+        char *base = g_path_get_basename(file_path);
+        gtk_editable_set_text(GTK_EDITABLE(ctx->filename_entry), base);
+        g_free(base);
+        return;
+    }
+    if (!ctx->directory && file_path && !g_file_test(file_path, G_FILE_TEST_IS_DIR))
+    {
+        GPtrArray *uris = g_ptr_array_new_with_free_func(g_free);
+        char *uri = g_filename_to_uri(file_path, NULL, NULL);
+        if (uri)
+            g_ptr_array_add(uris, uri);
+        if (uris->len > 0)
+            finish_portal_response(ctx, 0, uris);
+        g_ptr_array_free(uris, TRUE);
+    }
+}
+
 static void on_portal_cancel_clicked(GtkButton *btn, gpointer user_data)
 {
     (void)btn;
@@ -147,6 +173,34 @@ static void on_portal_win_destroy(GtkWidget *w, gpointer user_data)
     g_free(ctx);
 }
 
+static void on_portal_grid_btn(GtkButton *b, gpointer u)
+{
+    (void)b;
+    AppState *s = u;
+    if (!s->is_list_view) return;
+    s->is_list_view = FALSE;
+    gtk_widget_add_css_class(s->grid_btn, "active");
+    gtk_widget_remove_css_class(s->list_btn, "active");
+    if (s->current_path) populate_directory(s, s->current_path);
+}
+
+static void on_portal_list_btn(GtkButton *b, gpointer u)
+{
+    (void)b;
+    AppState *s = u;
+    if (s->is_list_view) return;
+    s->is_list_view = TRUE;
+    gtk_widget_add_css_class(s->list_btn, "active");
+    gtk_widget_remove_css_class(s->grid_btn, "active");
+    if (s->current_path) populate_directory(s, s->current_path);
+}
+
+static void on_portal_root_btn(GtkButton *b, gpointer u)
+{
+    (void)b;
+    navigate_to_path((AppState *)u, "/", TRUE);
+}
+
 GtkWidget *open_portal_chooser_dialog(GtkApplication *app,
                                       const char *title,
                                       const char *start_dir,
@@ -156,6 +210,8 @@ GtkWidget *open_portal_chooser_dialog(GtkApplication *app,
                                       gboolean directory,
                                       GDBusMethodInvocation *invocation)
 {
+    blurred_theme_init();
+
     GtkCssProvider *provider = gtk_css_provider_new();
     if (g_file_test("src/bfiles.css", G_FILE_TEST_EXISTS))
         gtk_css_provider_load_from_path(provider, "src/bfiles.css");
@@ -164,24 +220,30 @@ GtkWidget *open_portal_chooser_dialog(GtkApplication *app,
     if (gdk_display_get_default())
     {
         gtk_style_context_add_provider_for_display(
-            gdk_display_get_default(), GTK_STYLE_PROVIDER(provider), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+            gdk_display_get_default(), GTK_STYLE_PROVIDER(provider), GTK_STYLE_PROVIDER_PRIORITY_USER);
     }
     g_object_unref(provider);
 
     AppState *state = g_new0(AppState, 1);
+    state->is_list_view = TRUE;
     state->double_click_open = FALSE;
     state->enable_thumbnails = TRUE;
     state->grid_cols = 2;
     state->sort_column = SORT_BY_NAME;
     state->sort_ascending = TRUE;
+    state->col_type_w = 120;
+    state->col_date_w = 135;
+    state->col_size_w = 75;
     load_app_settings(state);
+    state->is_portal_chooser = TRUE;
+    state->double_click_open = TRUE;
+    state->grid_cols = CLAMP(state->grid_cols, 0, 4);
 
     GtkWidget *win = app ? gtk_application_window_new(app) : gtk_window_new();
     gtk_window_set_title(GTK_WINDOW(win), title ? title : (is_save ? "Save File" : "Open File"));
     gtk_window_set_decorated(GTK_WINDOW(win), FALSE);
-    gtk_window_set_default_size(GTK_WINDOW(win), 840, 540);
-    gtk_widget_set_size_request(win, 680, 440);
-    gtk_widget_add_css_class(win, "blurred-files-window");
+    gtk_window_set_default_size(GTK_WINDOW(win), 920, 580);
+    gtk_widget_set_size_request(win, 740, 460);
     state->window = win;
     g_object_set_data(G_OBJECT(win), "app-state", state);
 
@@ -192,109 +254,169 @@ GtkWidget *open_portal_chooser_dialog(GtkApplication *app,
     ctx->is_save = is_save;
     ctx->multiple = multiple;
     ctx->directory = directory;
+    g_object_set_data(G_OBJECT(win), "portal-ctx", ctx);
 
     g_signal_connect(win, "close-request", G_CALLBACK(on_portal_close_req), ctx);
     g_signal_connect(win, "destroy", G_CALLBACK(on_portal_win_destroy), ctx);
 
     GtkEventController *kc = gtk_event_controller_key_new();
+    gtk_event_controller_set_propagation_phase(kc, GTK_PHASE_CAPTURE);
     g_signal_connect(kc, "key-pressed", G_CALLBACK(on_portal_key_pressed), ctx);
     gtk_widget_add_controller(win, kc);
 
     GtkWidget *overlay = gtk_overlay_new();
+    gtk_window_set_child(GTK_WINDOW(win), overlay);
+
     GtkWidget *bg = gtk_drawing_area_new();
     gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(bg), on_draw_squircle_bg, NULL, NULL);
     blurred_theme_register_canvas(bg);
     gtk_overlay_set_child(GTK_OVERLAY(overlay), bg);
 
-    GtkWidget *inner = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
-    gtk_widget_add_css_class(inner, "window-inner");
+    GtkWidget *main_hbox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    gtk_widget_add_css_class(main_hbox, "window-inner");
+    gtk_box_append(GTK_BOX(main_hbox), build_sidebar_widget(state));
+
+    GtkWidget *content_pane = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    gtk_widget_add_css_class(content_pane, "content-controls");
+    gtk_widget_set_hexpand(content_pane, TRUE);
 
     /* Header */
     GtkWidget *wh = gtk_window_handle_new();
-    GtkWidget *hdr = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    GtkWidget *hdr = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
     gtk_widget_add_css_class(hdr, "squircle-header-content");
     gtk_window_handle_set_child(GTK_WINDOW_HANDLE(wh), hdr);
 
     GtkWidget *back_b = gtk_button_new_from_icon_name("go-previous-symbolic");
     GtkWidget *fwd_b = gtk_button_new_from_icon_name("go-next-symbolic");
+    gtk_widget_remove_css_class(back_b, "circular");
+    gtk_widget_remove_css_class(fwd_b, "circular");
     gtk_widget_add_css_class(back_b, "nav-btn");
     gtk_widget_add_css_class(fwd_b, "nav-btn");
+    gtk_widget_set_size_request(back_b, 30, 30);
+    gtk_widget_set_size_request(fwd_b, 30, 30);
     g_signal_connect(back_b, "clicked", G_CALLBACK(on_back_clicked), state);
     g_signal_connect(fwd_b, "clicked", G_CALLBACK(on_fwd_clicked), state);
     state->back_btn = back_b;
     state->fwd_btn = fwd_b;
 
-    GtkWidget *bc_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
-    gtk_widget_add_css_class(bc_box, "breadcrumb-bar");
-    gtk_widget_set_hexpand(bc_box, TRUE);
-    state->breadcrumb_box = bc_box;
+    GtkWidget *nav_grp = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    gtk_widget_add_css_class(nav_grp, "joined-btn-group");
+    gtk_widget_set_valign(nav_grp, GTK_ALIGN_CENTER);
+    gtk_box_append(GTK_BOX(nav_grp), back_b);
+    gtk_box_append(GTK_BOX(nav_grp), fwd_b);
 
-    GtkWidget *search = gtk_search_entry_new();
-    gtk_widget_add_css_class(search, "header-search");
-    gtk_widget_set_size_request(search, 180, 30);
-    g_object_set(search, "placeholder-text", "Filter files...", NULL);
-    g_signal_connect(search, "search-changed", G_CALLBACK(on_search_changed), state);
-    state->search_entry = search;
+    GtkWidget *root_b = gtk_button_new_with_label("/");
+    gtk_widget_add_css_class(root_b, "breadcrumb-pill");
+    gtk_widget_set_size_request(root_b, -1, 30);
+    gtk_widget_set_valign(root_b, GTK_ALIGN_CENTER);
 
-    GtkWidget *cls_b = gtk_button_new_from_icon_name("window-close-symbolic");
-    gtk_widget_add_css_class(cls_b, "win-ctrl-btn");
-    gtk_widget_set_size_request(cls_b, 30, 30);
-    g_signal_connect(cls_b, "clicked", G_CALLBACK(on_portal_cancel_clicked), ctx);
-
-    gtk_box_append(GTK_BOX(hdr), back_b);
-    gtk_box_append(GTK_BOX(hdr), fwd_b);
-    gtk_box_append(GTK_BOX(hdr), bc_box);
-    gtk_box_append(GTK_BOX(hdr), search);
-    gtk_box_append(GTK_BOX(hdr), cls_b);
-    gtk_box_append(GTK_BOX(inner), wh);
-
-    /* Body: Sidebar + File Grid */
-    GtkWidget *body = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
-    gtk_widget_set_vexpand(body, TRUE);
-    gtk_widget_set_margin_start(body, 22);
-    gtk_widget_set_margin_end(body, 22);
-
-    gtk_box_append(GTK_BOX(body), build_sidebar_widget(state));
-    gtk_box_append(GTK_BOX(body), build_file_grid_overlay(state));
-    gtk_box_append(GTK_BOX(inner), body);
-
-    /* Bottom Action Footer */
+g_signal_connect(root_b, "clicked", G_CALLBACK(on_portal_root_btn), state);
+state->root_btn = root_b;
+GtkWidget *bc_scroll = gtk_scrolled_window_new();
+gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(bc_scroll), GTK_POLICY_EXTERNAL, GTK_POLICY_NEVER);
+gtk_widget_set_hexpand(bc_scroll, TRUE);
+gtk_widget_set_valign(bc_scroll, GTK_ALIGN_CENTER);
+state->breadcrumb_scroll = bc_scroll;
+GtkWidget *bc_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
+gtk_widget_add_css_class(bc_box, "breadcrumb-container");
+gtk_widget_set_valign(bc_box, GTK_ALIGN_CENTER);
+state->breadcrumb_box = bc_box;
+gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(bc_scroll), bc_box);
+GtkWidget *crumb_sec = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+gtk_widget_set_hexpand(crumb_sec, TRUE);
+gtk_widget_set_valign(crumb_sec, GTK_ALIGN_CENTER);
+gtk_widget_set_margin_start(crumb_sec, 12);
+gtk_widget_set_margin_end(crumb_sec, 12);
+gtk_box_append(GTK_BOX(crumb_sec), root_b);
+gtk_box_append(GTK_BOX(crumb_sec), bc_scroll);
+GtkWidget *grid_b = gtk_button_new_from_icon_name("view-grid-symbolic");
+GtkWidget *list_b = gtk_button_new_from_icon_name("view-list-symbolic");
+gtk_widget_remove_css_class(grid_b, "circular");
+gtk_widget_remove_css_class(list_b, "circular");
+gtk_widget_add_css_class(grid_b, "view-btn");
+gtk_widget_add_css_class(list_b, "view-btn");
+gtk_widget_add_css_class(state->is_list_view ? list_b : grid_b, "active");
+gtk_widget_set_size_request(grid_b, 30, 30);
+gtk_widget_set_size_request(list_b, 30, 30);
+g_signal_connect(grid_b, "clicked", G_CALLBACK(on_portal_grid_btn), state);
+g_signal_connect(list_b, "clicked", G_CALLBACK(on_portal_list_btn), state);
+state->grid_btn = grid_b;
+state->list_btn = list_b;
+GtkWidget *view_grp = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+gtk_widget_add_css_class(view_grp, "joined-btn-group");
+gtk_widget_set_valign(view_grp, GTK_ALIGN_CENTER);
+gtk_box_append(GTK_BOX(view_grp), grid_b);
+gtk_box_append(GTK_BOX(view_grp), list_b);
+GtkWidget *search = gtk_search_entry_new();
+gtk_widget_add_css_class(search, "header-search");
+gtk_widget_set_size_request(search, 160, 30);
+gtk_widget_set_valign(search, GTK_ALIGN_CENTER);
+gtk_widget_set_margin_start(search, 8);
+g_signal_connect(search, "search-changed", G_CALLBACK(on_search_changed), state);
+state->search_entry = search;
+GtkWidget *cls_b = gtk_button_new_from_icon_name("window-close-symbolic");
+gtk_widget_add_css_class(cls_b, "win-ctrl-btn");
+gtk_widget_set_size_request(cls_b, 30, 30);
+gtk_widget_set_valign(cls_b, GTK_ALIGN_CENTER);
+gtk_widget_set_margin_start(cls_b, 12);
+g_signal_connect(cls_b, "clicked", G_CALLBACK(on_portal_cancel_clicked), ctx);
+gtk_box_append(GTK_BOX(hdr), nav_grp);
+gtk_box_append(GTK_BOX(hdr), crumb_sec);
+gtk_box_append(GTK_BOX(hdr), view_grp);
+gtk_box_append(GTK_BOX(hdr), search);
+gtk_box_append(GTK_BOX(hdr), cls_b);
+gtk_box_append(GTK_BOX(content_pane), wh);
+/* File Grid / List Area */
+gtk_box_append(GTK_BOX(content_pane), build_list_column_headers(state));
+GtkWidget *grid_area = build_file_grid_overlay(state);
+gtk_widget_set_vexpand(grid_area, TRUE);
+gtk_widget_set_hexpand(grid_area, TRUE);
+gtk_box_append(GTK_BOX(content_pane), grid_area);
+/* Bottom Action Footer */
     GtkWidget *footer = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
-    gtk_widget_set_margin_start(footer, 26);
-    gtk_widget_set_margin_end(footer, 26);
-    gtk_widget_set_margin_bottom(footer, 10);
+    gtk_widget_add_css_class(footer, "portal-footer-bar");
+    gtk_widget_set_margin_start(footer, 20);
+    gtk_widget_set_margin_end(footer, 32);
+    gtk_widget_set_margin_top(footer, 2);
+    gtk_widget_set_margin_bottom(footer, 18);
+    gtk_widget_set_valign(footer, GTK_ALIGN_CENTER);
 
     GtkWidget *status = gtk_label_new("");
     gtk_widget_add_css_class(status, "status-bar-label");
     gtk_widget_set_hexpand(status, TRUE);
     gtk_widget_set_halign(status, GTK_ALIGN_START);
+    gtk_widget_set_valign(status, GTK_ALIGN_CENTER);
     state->status_label = status;
     gtk_box_append(GTK_BOX(footer), status);
 
     if (is_save)
     {
+        GtkWidget *fentry = gtk_entry_new();
+        gtk_widget_add_css_class(fentry, "modal-text-entry");
+        gtk_widget_set_size_request(fentry, 230, 32);
+        gtk_widget_set_valign(fentry, GTK_ALIGN_CENTER);
+        if (suggested_name && *suggested_name)
+            gtk_editable_set_text(GTK_EDITABLE(fentry), suggested_name);
+        ctx->filename_entry = fentry;
+        gtk_box_append(GTK_BOX(footer), fentry);
+    }
 
-GtkWidget *fentry = gtk_entry_new();
-gtk_widget_add_css_class(fentry, "modal-text-entry");
-gtk_widget_set_size_request(fentry, 240, -1);
-if (suggested_name && *suggested_name)
-gtk_editable_set_text(GTK_EDITABLE(fentry), suggested_name);
-ctx->filename_entry = fentry;
-gtk_box_append(GTK_BOX(footer), fentry);
-}
-GtkWidget *cancel_btn = gtk_button_new_with_label("Cancel");
-gtk_widget_add_css_class(cancel_btn, "modal-secondary-btn");
-g_signal_connect(cancel_btn, "clicked", G_CALLBACK(on_portal_cancel_clicked), ctx);
-GtkWidget *ok_btn = gtk_button_new_with_label(is_save ? "Save" : (directory ? "Select Folder" : "Open"));
-gtk_widget_add_css_class(ok_btn, "modal-primary-btn");
-g_signal_connect(ok_btn, "clicked", G_CALLBACK(on_portal_confirm_clicked), ctx);
-ctx->confirm_btn = ok_btn;
-gtk_box_append(GTK_BOX(footer), cancel_btn);
-gtk_box_append(GTK_BOX(footer), ok_btn);
-gtk_box_append(GTK_BOX(inner), footer);
-gtk_overlay_add_overlay(GTK_OVERLAY(overlay), inner);
-gtk_overlay_set_measure_overlay(GTK_OVERLAY(overlay), inner, TRUE);
-gtk_window_set_child(GTK_WINDOW(win), overlay);
+    GtkWidget *cancel_btn = gtk_button_new_with_label("Cancel");
+    gtk_widget_add_css_class(cancel_btn, "portal-btn-cancel");
+    gtk_widget_set_valign(cancel_btn, GTK_ALIGN_CENTER);
+    g_signal_connect(cancel_btn, "clicked", G_CALLBACK(on_portal_cancel_clicked), ctx);
+
+    GtkWidget *ok_btn = gtk_button_new_with_label(is_save ? "Save" : (directory ? "Select Folder" : "Open"));
+    gtk_widget_add_css_class(ok_btn, "portal-btn-open");
+    gtk_widget_set_valign(ok_btn, GTK_ALIGN_CENTER);
+    g_signal_connect(ok_btn, "clicked", G_CALLBACK(on_portal_confirm_clicked), ctx);
+    ctx->confirm_btn = ok_btn;
+
+    gtk_box_append(GTK_BOX(footer), cancel_btn);
+    gtk_box_append(GTK_BOX(footer), ok_btn);
+    gtk_box_append(GTK_BOX(content_pane), footer);
+gtk_box_append(GTK_BOX(main_hbox), content_pane);
+gtk_overlay_add_overlay(GTK_OVERLAY(overlay), main_hbox);
 const char *init_dir = (start_dir && g_file_test(start_dir, G_FILE_TEST_IS_DIR))
 ? start_dir
 : g_get_home_dir();
@@ -303,28 +425,29 @@ gtk_window_present(GTK_WINDOW(win));
 return win;
 }
 static const char *PORTAL_XML =
-""
-"  "
-"    "
-"      "
-"      "
-"      "
-"      "
-"      "
-"      "
-"      "
-"    "
-"    "
-"      "
-"      "
-"      "
-"      "
-"      "
-"      "
-"      "
-"    "
-"  "
-"";
+    "<node>"
+    "  <interface name='org.freedesktop.impl.portal.FileChooser'>"
+    "    <method name='OpenFile'>"
+    "      <arg type='o' name='handle' direction='in'/>"
+    "      <arg type='s' name='app_id' direction='in'/>"
+    "      <arg type='s' name='parent_window' direction='in'/>"
+    "      <arg type='s' name='title' direction='in'/>"
+    "      <arg type='a{sv}' name='options' direction='in'/>"
+    "      <arg type='u' name='response' direction='out'/>"
+    "      <arg type='a{sv}' name='results' direction='out'/>"
+    "    </method>"
+    "    <method name='SaveFile'>"
+    "      <arg type='o' name='handle' direction='in'/>"
+    "      <arg type='s' name='app_id' direction='in'/>"
+    "      <arg type='s' name='parent_window' direction='in'/>"
+    "      <arg type='s' name='title' direction='in'/>"
+    "      <arg type='a{sv}' name='options' direction='in'/>"
+    "      <arg type='u' name='response' direction='out'/>"
+    "      <arg type='a{sv}' name='results' direction='out'/>"
+    "    </method>"
+    "  </interface>"
+    "</node>";
+
 static void on_portal_method_call(GDBusConnection *conn,
 const gchar *sender,
 const gchar *obj_path,
@@ -365,41 +488,58 @@ static const GDBusInterfaceVTable portal_vtable = {
 .get_property = NULL,
 .set_property = NULL,
 };
+static GDBusNodeInfo *g_portal_node_info = NULL;
 static void on_portal_bus_acquired(GDBusConnection *conn, const gchar *name, gpointer user_data)
 {
 (void)name;
-GDBusNodeInfo *info = g_dbus_node_info_new_for_xml(PORTAL_XML, NULL);
-if (info && info->interfaces && info->interfaces[0])
+GError *err = NULL;
+if (!g_portal_node_info)
+g_portal_node_info = g_dbus_node_info_new_for_xml(PORTAL_XML, &err);
+if (err)
+{
+g_warning("Portal XML parse failed: %s", err->message);
+g_clear_error(&err);
+return;
+}
+if (g_portal_node_info && g_portal_node_info->interfaces && g_portal_node_info->interfaces[0])
 {
 g_dbus_connection_register_object(conn,
 "/org/freedesktop/portal/desktop",
-info->interfaces[0],
+g_dbus_interface_info_ref(g_portal_node_info->interfaces[0]),
 &portal_vtable,
 user_data,
-NULL,
-NULL);
+(GDestroyNotify)g_dbus_interface_info_unref,
+&err);
+if (err)
+{
+g_warning("Portal object register failed: %s", err->message);
+g_clear_error(&err);
 }
-if (info)
-g_dbus_node_info_unref(info);
+}
 }
 static void on_portal_activate(GtkApplication *app, gpointer user_data)
 {
 (void)user_data;
+blurred_theme_init();
 g_application_hold(G_APPLICATION(app));
-g_bus_own_name(G_BUS_TYPE_SESSION,
+GDBusConnection *conn = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, NULL);
+if (conn)
+{
+on_portal_bus_acquired(conn, "org.freedesktop.impl.portal.desktop.blurred", app);
+g_bus_own_name_on_connection(conn,
 "org.freedesktop.impl.portal.desktop.blurred",
 G_BUS_NAME_OWNER_FLAGS_REPLACE,
-on_portal_bus_acquired,
 NULL,
 NULL,
 app,
 NULL);
 }
+}
 int run_portal_mode(int argc, char **argv)
 {
 (void)argc;
 (void)argv;
-GtkApplication *app = gtk_application_new("org.freedesktop.impl.portal.desktop.blurred", G_APPLICATION_DEFAULT_FLAGS);
+GtkApplication *app = gtk_application_new("com.github.blurredfiles.portal", G_APPLICATION_NON_UNIQUE);
 g_signal_connect(app, "activate", G_CALLBACK(on_portal_activate), NULL);
 int status = g_application_run(G_APPLICATION(app), 0, NULL);
 g_object_unref(app);

@@ -55,6 +55,12 @@ static void open_item_action(ItemData *id)
         return;
     }
 
+    if (id->state && id->state->is_portal_chooser)
+    {
+        portal_confirm_selected_file(id->state, id->full_path);
+        return;
+    }
+
     char *uri = g_filename_to_uri(id->full_path, NULL, NULL);
     GError *err = NULL;
 
