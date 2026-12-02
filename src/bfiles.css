@@ -1380,3 +1380,31 @@ window.theme-light .file-card-btn:hover .file-list-row {
 window.desktop-icons-hidden .desktop-files-grid {
     opacity: 0;
 }
+
+/* --- Live File & Archive Progress Bar --- */
+.file-op-progress-box {
+    margin: 4px 12px 2px 12px;
+    padding: 7px 14px;
+    border-radius: 14px;
+    background-image: linear-gradient(180deg, rgba(56, 63, 78, 0.90) 0%, rgba(42, 47, 60, 0.90) 100%);
+    border: 1px solid @accent_mid;
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.28), 0 0 10px @accent_glow;
+}
+
+.file-op-progress-label {
+    color: #eef2f8;
+    font-size: 12px;
+    font-weight: 600;
+}
+
+progressbar.file-op-progressbar trough {
+    background-color: rgba(255, 255, 255, 0.14);
+    border-radius: 999px;
+    min-height: 7px;
+}
+
+progressbar.file-op-progressbar progress {
+    background-image: linear-gradient(90deg, @accent_start 0%, @accent_mid 100%);
+    border-radius: 999px;
+    min-height: 7px;
+}

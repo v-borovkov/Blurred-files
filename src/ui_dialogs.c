@@ -467,150 +467,183 @@ void show_create_item_dialog(AppState *state, gboolean is_folder)
     gtk_window_present(GTK_WINDOW(dialog));
     gtk_widget_grab_focus(entry);
 }
-/* --- Open With Application Chooser Dialog --- */
-typedef struct
-{
+/* --- Open With Application Chooser Dialog (Searchable All-Apps + Custom Command) --- */
+typedef struct {
     char *file_path;
     GtkWidget *dialog;
+    GtkWidget *listbox;
+    GList *rec_apps;
+    GList *all_apps;
 } OpenWithData;
+
 static void close_open_with_cleanly(OpenWithData *owd)
 {
-    if (!owd)
-        return;
+    if (!owd) return;
     GtkWidget *dlg = owd->dialog;
+    g_list_free_full(owd->rec_apps, g_object_unref);
+    g_list_free_full(owd->all_apps, g_object_unref);
     g_free(owd->file_path);
     g_free(owd);
     if (dlg && GTK_IS_WINDOW(dlg))
-    {
         gtk_window_destroy(GTK_WINDOW(dlg));
-    }
 }
+
 static void on_open_with_row_activated(GtkListBox *box, GtkListBoxRow *row, gpointer user_data)
 {
     (void)box;
     OpenWithData *owd = (OpenWithData *)user_data;
-    GAppInfo *app_info = g_object_get_data(G_OBJECT(row), "app-info");
-    if (app_info && owd->file_path)
-    {
+    GAppInfo *ai = g_object_get_data(G_OBJECT(row), "app-info");
+    const char *cmd = g_object_get_data(G_OBJECT(row), "custom-cmd");
+    if (ai && owd->file_path) {
         GFile *file = g_file_new_for_path(owd->file_path);
         GList *files = g_list_append(NULL, file);
-        g_app_info_launch(app_info, files, NULL, NULL);
+        g_app_info_launch(ai, files, NULL, NULL);
         g_list_free(files);
         g_object_unref(file);
+    } else if (cmd && *cmd && owd->file_path) {
+        int argc = 0;
+        char **argv = NULL;
+        if (g_shell_parse_argv(cmd, &argc, &argv, NULL) && argc > 0) {
+            GPtrArray *av = g_ptr_array_new_with_free_func(g_free);
+            for (int i = 0; i < argc; i++) g_ptr_array_add(av, g_strdup(argv[i]));
+            g_ptr_array_add(av, g_strdup(owd->file_path));
+            g_ptr_array_add(av, NULL);
+            g_spawn_async(NULL, (char **)av->pdata, NULL, G_SPAWN_SEARCH_PATH, NULL, NULL, NULL, NULL);
+            g_ptr_array_free(av, TRUE);
+        }
+        g_strfreev(argv);
     }
     close_open_with_cleanly(owd);
 }
-static void on_open_with_close_clicked(GtkButton *btn, gpointer user_data)
+
+static void rebuild_open_with_list(OpenWithData *owd, const char *raw_q)
 {
-    (void)btn;
-    close_open_with_cleanly((OpenWithData *)user_data);
-}
-static gboolean on_open_with_key_pressed(GtkEventControllerKey *ctrl,
-                                         guint keyval,
-                                         guint keycode,
-                                         GdkModifierType mods,
-                                         gpointer user_data)
-{
-    (void)ctrl;
-    (void)keycode;
-    (void)mods;
-    if (keyval == GDK_KEY_Escape)
-    {
-        close_open_with_cleanly((OpenWithData *)user_data);
-        return TRUE;
-    }
-    return FALSE;
-}
-void show_open_with_dialog(AppState *state, const char *file_path)
-{
-    GFile *file = g_file_new_for_path(file_path);
-    GFileInfo *info = g_file_query_info(file, "standard::content-type", G_FILE_QUERY_INFO_NONE, NULL, NULL);
-    const char *ctype = info ? g_file_info_get_content_type(info) : "application/octet-stream";
-    GList *apps = g_app_info_get_all_for_type(ctype);
-    if (!apps)
-    {
-        apps = g_app_info_get_all();
-    }
-    GtkWidget *dialog = gtk_window_new();
-    gtk_window_set_title(GTK_WINDOW(dialog), "Open With");
-    gtk_window_set_transient_for(GTK_WINDOW(dialog), GTK_WINDOW(state->window));
-    gtk_window_set_modal(GTK_WINDOW(dialog), FALSE);
-    gtk_window_set_decorated(GTK_WINDOW(dialog), FALSE);
-    gtk_window_set_default_size(GTK_WINDOW(dialog), 390, 430);
-    gtk_widget_add_css_class(dialog, "settings-modal-window");
-    OpenWithData *owd = g_new0(OpenWithData, 1);
-    owd->file_path = g_strdup(file_path);
-    owd->dialog = dialog;
-    GtkEventController *key_ctrl = gtk_event_controller_key_new();
-    g_signal_connect(key_ctrl, "key-pressed", G_CALLBACK(on_open_with_key_pressed), owd);
-    gtk_widget_add_controller(dialog, key_ctrl);
-    GtkWidget *overlay = gtk_overlay_new();
-    GtkWidget *bg_canvas = gtk_drawing_area_new();
-    gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(bg_canvas), on_draw_modal_squircle, NULL, NULL);
-    blurred_theme_register_canvas(bg_canvas);
-    gtk_overlay_set_child(GTK_OVERLAY(overlay), bg_canvas);
-    GtkWidget *card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
-    gtk_widget_add_css_class(card, "squircle-modal-inner");
-    GtkWidget *handle = gtk_window_handle_new();
-    GtkWidget *hdr = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
-    gtk_widget_add_css_class(hdr, "settings-modal-header");
-    GtkWidget *hdr_icon = gtk_image_new_from_icon_name("system-run-symbolic");
-    gtk_image_set_pixel_size(GTK_IMAGE(hdr_icon), 18);
-    gtk_widget_add_css_class(hdr_icon, "settings-header-icon");
-    GtkWidget *title_lbl = gtk_label_new("Open With Application");
-    gtk_widget_add_css_class(title_lbl, "settings-modal-title");
-    gtk_widget_set_hexpand(title_lbl, TRUE);
-    gtk_widget_set_halign(title_lbl, GTK_ALIGN_START);
-    GtkWidget *close_btn = gtk_button_new_from_icon_name("window-close-symbolic");
-    gtk_widget_add_css_class(close_btn, "win-ctrl-btn");
-    gtk_widget_add_css_class(close_btn, "modal-close-btn");
-    gtk_widget_set_size_request(close_btn, 28, 28);
-    g_signal_connect(close_btn, "clicked", G_CALLBACK(on_open_with_close_clicked), owd);
-    gtk_box_append(GTK_BOX(hdr), hdr_icon);
-    gtk_box_append(GTK_BOX(hdr), title_lbl);
-    gtk_box_append(GTK_BOX(hdr), close_btn);
-    gtk_window_handle_set_child(GTK_WINDOW_HANDLE(handle), hdr);
-    gtk_box_append(GTK_BOX(card), handle);
-    GtkWidget *sw = gtk_scrolled_window_new();
-    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(sw), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
-    gtk_widget_set_vexpand(sw, TRUE);
-    GtkWidget *listbox = gtk_list_box_new();
-    gtk_widget_add_css_class(listbox, "modal-app-listbox");
-    gtk_list_box_set_selection_mode(GTK_LIST_BOX(listbox), GTK_SELECTION_NONE);
-    g_signal_connect(listbox, "row-activated", G_CALLBACK(on_open_with_row_activated), owd);
-    for (GList *l = apps; l != NULL; l = l->next)
-    {
+    GtkWidget *c = gtk_widget_get_first_child(owd->listbox);
+    while (c) { GtkWidget *n = gtk_widget_get_next_sibling(c); gtk_list_box_remove(GTK_LIST_BOX(owd->listbox), c); c = n; }
+    char *q = raw_q ? g_strstrip(g_strdup(raw_q)) : g_strdup("");
+    gboolean has_q = (*q != '\0');
+    char *qlc = has_q ? g_ascii_strdown(q, -1) : NULL;
+    GList *src_list = has_q ? owd->all_apps : (owd->rec_apps ? owd->rec_apps : owd->all_apps);
+    GHashTable *seen = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    for (GList *l = src_list; l != NULL; l = l->next) {
         GAppInfo *ai = G_APP_INFO(l->data);
-        if (!g_app_info_should_show(ai))
-            continue;
+        if (!has_q && !g_app_info_should_show(ai)) continue;
+        const char *dn = g_app_info_get_display_name(ai), *ex = g_app_info_get_executable(ai), *id = g_app_info_get_id(ai);
+        const char *key = id ? id : (dn ? dn : ex);
+        if (key && g_hash_table_contains(seen, key)) continue;
+        if (qlc) {
+            char *dlc = dn ? g_ascii_strdown(dn, -1) : g_strdup("");
+            char *elc = ex ? g_ascii_strdown(ex, -1) : g_strdup("");
+            gboolean ok = (strstr(dlc, qlc) || strstr(elc, qlc));
+            g_free(dlc); g_free(elc);
+            if (!ok) continue;
+        }
+        if (key) g_hash_table_add(seen, g_strdup(key));
         GtkWidget *row = gtk_list_box_row_new();
         gtk_widget_add_css_class(row, "modal-app-list-row");
         g_object_set_data_full(G_OBJECT(row), "app-info", g_object_ref(ai), g_object_unref);
-        GtkWidget *hbox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
-        gtk_widget_add_css_class(hbox, "settings-row");
-        gtk_widget_add_css_class(hbox, "clickable-modal-row");
-        GIcon *gicon = g_app_info_get_icon(ai);
-        GtkWidget *icon = gicon
-                              ? gtk_image_new_from_gicon(gicon)
-                              : gtk_image_new_from_icon_name("application-x-executable");
-        gtk_image_set_pixel_size(GTK_IMAGE(icon), 24);
-        GtkWidget *lbl = gtk_label_new(g_app_info_get_display_name(ai));
+        GtkWidget *hb = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+        gtk_widget_add_css_class(hb, "settings-row");
+        gtk_widget_add_css_class(hb, "clickable-modal-row");
+        GIcon *gi = g_app_info_get_icon(ai);
+        GtkWidget *ic = gi ? gtk_image_new_from_gicon(gi) : gtk_image_new_from_icon_name("application-x-executable");
+        gtk_image_set_pixel_size(GTK_IMAGE(ic), 24);
+        GtkWidget *lbl = gtk_label_new(dn ? dn : ex);
         gtk_widget_add_css_class(lbl, "settings-row-title");
         gtk_widget_set_halign(lbl, GTK_ALIGN_START);
-        gtk_box_append(GTK_BOX(hbox), icon);
-        gtk_box_append(GTK_BOX(hbox), lbl);
-        gtk_list_box_row_set_child(GTK_LIST_BOX_ROW(row), hbox);
-        gtk_list_box_append(GTK_LIST_BOX(listbox), row);
+        gtk_box_append(GTK_BOX(hb), ic); gtk_box_append(GTK_BOX(hb), lbl);
+        gtk_list_box_row_set_child(GTK_LIST_BOX_ROW(row), hb);
+        gtk_list_box_append(GTK_LIST_BOX(owd->listbox), row);
     }
-    g_list_free_full(apps, g_object_unref);
-    if (info)
-        g_object_unref(info);
-    g_object_unref(file);
-    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(sw), listbox);
+    if (has_q) {
+        GtkWidget *row = gtk_list_box_row_new();
+        gtk_widget_add_css_class(row, "modal-app-list-row");
+        g_object_set_data_full(G_OBJECT(row), "custom-cmd", g_strdup(q), g_free);
+        GtkWidget *hb = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+        gtk_widget_add_css_class(hb, "settings-row");
+        gtk_widget_add_css_class(hb, "clickable-modal-row");
+        GtkWidget *ic = gtk_image_new_from_icon_name("utilities-terminal-symbolic");
+        gtk_image_set_pixel_size(GTK_IMAGE(ic), 24);
+        char *ct = g_strdup_printf("Run command: %s", q);
+        GtkWidget *lbl = gtk_label_new(ct); g_free(ct);
+        gtk_widget_add_css_class(lbl, "settings-row-title");
+        gtk_box_append(GTK_BOX(hb), ic); gtk_box_append(GTK_BOX(hb), lbl);
+        gtk_list_box_row_set_child(GTK_LIST_BOX_ROW(row), hb);
+        gtk_list_box_append(GTK_LIST_BOX(owd->listbox), row);
+    }
+    g_hash_table_destroy(seen); g_free(qlc); g_free(q);
+}
+
+static void on_ow_search(GtkSearchEntry *e, gpointer d) { rebuild_open_with_list(d, gtk_editable_get_text(GTK_EDITABLE(e))); }
+static void on_ow_close(GtkButton *b, gpointer d) { (void)b; close_open_with_cleanly(d); }
+static gboolean on_ow_key(GtkEventControllerKey *c, guint k, guint kc, GdkModifierType m, gpointer d) {
+    (void)c; (void)kc; (void)m;
+    if (k == GDK_KEY_Escape) { close_open_with_cleanly(d); return TRUE; }
+    return FALSE;
+}
+
+void show_open_with_dialog(AppState *state, const char *file_path)
+{
+    GFile *f = g_file_new_for_path(file_path);
+    GFileInfo *fi = g_file_query_info(f, "standard::content-type", G_FILE_QUERY_INFO_NONE, NULL, NULL);
+    const char *ct = fi ? g_file_info_get_content_type(fi) : "application/octet-stream";
+    OpenWithData *owd = g_new0(OpenWithData, 1);
+    owd->file_path = g_strdup(file_path);
+    owd->rec_apps = g_app_info_get_all_for_type(ct);
+    owd->all_apps = g_app_info_get_all();
+    if (fi) g_object_unref(fi);
+    g_object_unref(f);
+
+    GtkWidget *dlg = gtk_window_new();
+    gtk_window_set_title(GTK_WINDOW(dlg), "Open With");
+    gtk_window_set_transient_for(GTK_WINDOW(dlg), GTK_WINDOW(state->window));
+    gtk_window_set_decorated(GTK_WINDOW(dlg), FALSE);
+    gtk_window_set_default_size(GTK_WINDOW(dlg), 420, 470);
+    gtk_widget_add_css_class(dlg, "settings-modal-window");
+    owd->dialog = dlg;
+
+    GtkEventController *kc = gtk_event_controller_key_new();
+    g_signal_connect(kc, "key-pressed", G_CALLBACK(on_ow_key), owd);
+    gtk_widget_add_controller(dlg, kc);
+
+    GtkWidget *ov = gtk_overlay_new(), *bg = gtk_drawing_area_new();
+    gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(bg), on_draw_modal_squircle, NULL, NULL);
+    blurred_theme_register_canvas(bg);
+    gtk_overlay_set_child(GTK_OVERLAY(ov), bg);
+
+    GtkWidget *card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
+    gtk_widget_add_css_class(card, "squircle-modal-inner");
+    GtkWidget *hdl = gtk_window_handle_new(), *hdr = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+    gtk_widget_add_css_class(hdr, "settings-modal-header");
+    GtkWidget *tl = gtk_label_new("Open With Application");
+    gtk_widget_add_css_class(tl, "settings-modal-title"); gtk_widget_set_hexpand(tl, TRUE); gtk_widget_set_halign(tl, GTK_ALIGN_START);
+    GtkWidget *cb = gtk_button_new_from_icon_name("window-close-symbolic");
+    gtk_widget_add_css_class(cb, "win-ctrl-btn"); gtk_widget_add_css_class(cb, "modal-close-btn"); gtk_widget_set_size_request(cb, 28, 28);
+    g_signal_connect(cb, "clicked", G_CALLBACK(on_ow_close), owd);
+    gtk_box_append(GTK_BOX(hdr), tl); gtk_box_append(GTK_BOX(hdr), cb);
+    gtk_window_handle_set_child(GTK_WINDOW_HANDLE(hdl), hdr); gtk_box_append(GTK_BOX(card), hdl);
+
+    GtkWidget *se = gtk_search_entry_new();
+    gtk_widget_add_css_class(se, "modal-text-entry");
+    g_object_set(se, "placeholder-text", "Search all apps or enter command...", NULL);
+    g_signal_connect(se, "search-changed", G_CALLBACK(on_ow_search), owd);
+    gtk_box_append(GTK_BOX(card), se);
+
+    GtkWidget *sw = gtk_scrolled_window_new();
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(sw), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+    gtk_widget_set_vexpand(sw, TRUE);
+    GtkWidget *lb = gtk_list_box_new();
+    gtk_widget_add_css_class(lb, "modal-app-listbox");
+    gtk_list_box_set_selection_mode(GTK_LIST_BOX(lb), GTK_SELECTION_NONE);
+    g_signal_connect(lb, "row-activated", G_CALLBACK(on_open_with_row_activated), owd);
+    owd->listbox = lb;
+    rebuild_open_with_list(owd, "");
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(sw), lb);
     gtk_box_append(GTK_BOX(card), sw);
-    gtk_overlay_add_overlay(GTK_OVERLAY(overlay), card);
-    gtk_window_set_child(GTK_WINDOW(dialog), overlay);
-    gtk_window_present(GTK_WINDOW(dialog));
+    gtk_overlay_add_overlay(GTK_OVERLAY(ov), card);
+    gtk_window_set_child(GTK_WINDOW(dlg), ov);
+    gtk_window_present(GTK_WINDOW(dlg));
+    gtk_widget_grab_focus(se);
 }
 /* --- Corner-Matched Dark Slate Superellipse Modal Canvas --- */
 static void draw_squircle_corner_arc(cairo_t *cr,

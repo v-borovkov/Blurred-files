@@ -467,6 +467,14 @@ static gboolean on_breadcrumb_scroll(GtkEventControllerScroll *ctrl, double dx, 
     return TRUE;
 }
 /* --- Main Application Window Assembly --- */
+static void on_progress_cancel_clicked(GtkButton *btn, gpointer user_data)
+{
+    (void)btn;
+    AppState *state = (AppState *)user_data;
+    if (state && state->op_cancellable)
+        g_cancellable_cancel(state->op_cancellable);
+}
+
 void activate_app_with_path(GtkApplication *app, const char *initial_path)
 {
     g_clear_weak_pointer(&last_resize_hovered_widget);
@@ -677,6 +685,37 @@ void activate_app_with_path(GtkApplication *app, const char *initial_path)
     gtk_box_append(GTK_BOX(content_pane), build_list_column_headers(state));
     /* Shared File Grid & Marquee Overlay */
     gtk_box_append(GTK_BOX(content_pane), build_file_grid_overlay(state));
+    /* Live File / Archive Progress Bar */
+    GtkWidget *prog_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+    gtk_widget_add_css_class(prog_box, "file-op-progress-box");
+    gtk_widget_set_visible(prog_box, FALSE);
+
+    GtkWidget *prog_lbl = gtk_label_new("Working...");
+    gtk_widget_add_css_class(prog_lbl, "file-op-progress-label");
+    gtk_widget_set_halign(prog_lbl, GTK_ALIGN_START);
+    gtk_label_set_ellipsize(GTK_LABEL(prog_lbl), PANGO_ELLIPSIZE_MIDDLE);
+    gtk_widget_set_size_request(prog_lbl, 240, -1);
+
+    GtkWidget *prog_bar = gtk_progress_bar_new();
+    gtk_widget_add_css_class(prog_bar, "file-op-progressbar");
+    gtk_widget_set_hexpand(prog_bar, TRUE);
+    gtk_widget_set_valign(prog_bar, GTK_ALIGN_CENTER);
+
+    GtkWidget *prog_cancel = gtk_button_new_from_icon_name("process-stop-symbolic");
+    gtk_widget_add_css_class(prog_cancel, "win-ctrl-btn");
+    gtk_widget_set_size_request(prog_cancel, 24, 24);
+    gtk_widget_set_tooltip_text(prog_cancel, "Cancel operation");
+    g_signal_connect(prog_cancel, "clicked", G_CALLBACK(on_progress_cancel_clicked), state);
+
+    state->progress_box = prog_box;
+    state->progress_bar = prog_bar;
+    state->progress_label = prog_lbl;
+
+    gtk_box_append(GTK_BOX(prog_box), prog_lbl);
+    gtk_box_append(GTK_BOX(prog_box), prog_bar);
+    gtk_box_append(GTK_BOX(prog_box), prog_cancel);
+    gtk_box_append(GTK_BOX(content_pane), prog_box);
+
     /* Bottom Status Bar */
     GtkWidget *status_bar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     gtk_widget_add_css_class(status_bar, "bottom-status-bar");

@@ -48,6 +48,11 @@ typedef struct
     GtkWidget *grid_btn;
     GtkWidget *list_btn;
     GtkWidget *status_label;
+    GtkWidget *progress_box;
+    GtkWidget *progress_bar;
+    GtkWidget *progress_label;
+    GCancellable *op_cancellable;
+    guint progress_pulse_id;
     GtkWidget *pinned_box;
     GtkWidget *drives_box;
     GtkWidget *root_btn;
@@ -142,6 +147,8 @@ void record_undo_action(AppState *state, UndoType type, GList *src_paths, GList 
 void perform_undo(AppState *state);
 void perform_redo(AppState *state);
 void open_directory_in_terminal(const char *dir_path);
+void show_file_op_progress(AppState *state, const char *text, double fraction, gboolean pulse);
+void hide_file_op_progress(AppState *state);
 
 /* fs_thumbs.c */
 void queue_async_thumbnail(AppState *state, GtkWidget *visual_slot, const char *full_path, int w, int h);

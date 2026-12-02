@@ -2,6 +2,46 @@
 #include <glib/gstdio.h>
 #include <string.h>
 
+static gboolean on_progress_pulse_tick(gpointer user_data)
+{
+    AppState *state = (AppState *)user_data;
+    if (!state || !state->progress_bar || !gtk_widget_get_visible(state->progress_box))
+        return G_SOURCE_REMOVE;
+    gtk_progress_bar_pulse(GTK_PROGRESS_BAR(state->progress_bar));
+    return G_SOURCE_CONTINUE;
+}
+
+void show_file_op_progress(AppState *state, const char *text, double fraction, gboolean pulse)
+{
+    if (!state || !state->progress_box) return;
+    if (state->progress_label && text)
+        gtk_label_set_text(GTK_LABEL(state->progress_label), text);
+    gtk_widget_set_visible(state->progress_box, TRUE);
+    if (pulse) {
+        gtk_progress_bar_pulse(GTK_PROGRESS_BAR(state->progress_bar));
+        if (state->progress_pulse_id == 0)
+            state->progress_pulse_id = g_timeout_add(90, on_progress_pulse_tick, state);
+    } else {
+        if (state->progress_pulse_id > 0) {
+            g_source_remove(state->progress_pulse_id);
+            state->progress_pulse_id = 0;
+        }
+        gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(state->progress_bar), CLAMP(fraction, 0.0, 1.0));
+    }
+}
+
+void hide_file_op_progress(AppState *state)
+{
+    if (!state) return;
+    if (state->progress_pulse_id > 0) {
+        g_source_remove(state->progress_pulse_id);
+        state->progress_pulse_id = 0;
+    }
+    if (state->progress_box)
+        gtk_widget_set_visible(state->progress_box, FALSE);
+}
+
+
 /* --- Selection Helpers --- */
 void clear_item_selection(AppState *state)
 {
@@ -453,75 +493,117 @@ static char *build_unique_destination_path(const char *dest_dir, const char *bas
     g_free(stem);
     return g_build_filename(dest_dir, basename, NULL);
 }
-void bulk_paste_clipboard_items(AppState *state)
-{
-    if (!state->clipboard_paths || !state->current_path)
-        return;
-    gboolean any_changed = FALSE;
-    gboolean was_cut = state->clipboard_is_cut;
-    GList *recorded_srcs = NULL;
-    GList *recorded_dsts = NULL;
-    for (GList *l = state->clipboard_paths; l != NULL; l = l->next)
-    {
-        const char *src_path = (const char *)l->data;
-        if (!g_file_test(src_path, G_FILE_TEST_EXISTS))
-            continue;
-        char *basename = g_path_get_basename(src_path);
-        char *dst_path = build_unique_destination_path(state->current_path, basename);
-        GFile *src = g_file_new_for_path(src_path);
-        GFile *dst = g_file_new_for_path(dst_path);
-        GError *err = NULL;
-        if (was_cut)
-        {
-            if (g_file_move(src, dst, G_FILE_COPY_NONE, NULL, NULL, NULL, &err))
-            {
-                any_changed = TRUE;
-                recorded_srcs = g_list_prepend(recorded_srcs, g_strdup(src_path));
-                recorded_dsts = g_list_prepend(recorded_dsts, g_strdup(dst_path));
-            }
-            else if (err)
-            {
-                g_warning("Move failed: %s", err->message);
-                g_error_free(err);
-            }
-        }
-        else
-        {
-            if (copy_file_or_dir_recursive(src, dst, &err))
-            {
-                any_changed = TRUE;
-                recorded_srcs = g_list_prepend(recorded_srcs, g_strdup(src_path));
-                recorded_dsts = g_list_prepend(recorded_dsts, g_strdup(dst_path));
-            }
-            else if (err)
-            {
-                g_warning("Copy failed: %s", err->message);
-                g_error_free(err);
-            }
-        }
-        g_object_unref(src);
-        g_object_unref(dst);
-        g_free(dst_path);
-        g_free(basename);
-    }
-    if (recorded_dsts != NULL)
-    {
-        record_undo_action(state,
-                           was_cut ? UNDO_MOVE_BACK : UNDO_DELETE_COPIES,
-                           g_list_reverse(recorded_srcs),
-                           g_list_reverse(recorded_dsts));
-    }
-    if (was_cut)
-    {
-        g_list_free_full(state->clipboard_paths, g_free);
-        state->clipboard_paths = NULL;
-        state->clipboard_is_cut = FALSE;
-    }
-    if (any_changed)
-    {
-        populate_directory(state, state->current_path);
-    }
+typedef struct {
+    AppState *state; char *dest_dir; GList *src_paths; gboolean is_cut;
+    GList *recorded_srcs; GList *recorded_dsts;
+} PasteTaskData;
+
+typedef struct { AppState *state; char *label; double fraction; } PasteProgMsg;
+
+static gboolean on_paste_prog_idle(gpointer d) {
+    PasteProgMsg *m = d;
+    show_file_op_progress(m->state, m->label, m->fraction, FALSE);
+    g_free(m->label); g_free(m);
+    return G_SOURCE_REMOVE;
 }
+
+static void emit_paste_prog(AppState *s, const char *lbl, double f) {
+    PasteProgMsg *m = g_new0(PasteProgMsg, 1);
+    m->state = s; m->label = g_strdup(lbl); m->fraction = f;
+    g_idle_add(on_paste_prog_idle, m);
+}
+
+typedef struct { AppState *state; const char *verb; const char *name; guint idx; guint total; } CopyProgCtx;
+
+static void on_copy_bytes_prog(goffset cur, goffset tot, gpointer d) {
+    CopyProgCtx *c = d;
+    double sub = (tot > 0) ? ((double)cur / (double)tot) : 0.0;
+    double all = ((double)c->idx + sub) / (double)MAX(1u, c->total);
+    char *lbl = g_strdup_printf("%s %u/%u: %s (%d%%)", c->verb, c->idx + 1, c->total, c->name, (int)(all * 100.0));
+    emit_paste_prog(c->state, lbl, all);
+    g_free(lbl);
+}
+
+static gboolean copy_rec_prog(GFile *src, GFile *dst, GCancellable *can, CopyProgCtx *c, GError **err) {
+    if (g_cancellable_is_cancelled(can)) return FALSE;
+    if (g_file_query_file_type(src, G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS, can) == G_FILE_TYPE_DIRECTORY) {
+        if (!g_file_make_directory_with_parents(dst, can, err)) {
+            if (*err && (*err)->code == G_IO_ERROR_EXISTS) g_clear_error(err);
+            else return FALSE;
+        }
+        GFileEnumerator *en = g_file_enumerate_children(src, "standard::name", G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS, can, err);
+        if (!en) return FALSE;
+        GFileInfo *inf;
+        while ((inf = g_file_enumerator_next_file(en, can, err)) != NULL) {
+            const char *cn = g_file_info_get_name(inf);
+            GFile *cs = g_file_get_child(src, cn), *cd = g_file_get_child(dst, cn);
+            gboolean ok = copy_rec_prog(cs, cd, can, c, err);
+            g_object_unref(cs); g_object_unref(cd); g_object_unref(inf);
+            if (!ok) { g_object_unref(en); return FALSE; }
+        }
+        g_object_unref(en);
+        return TRUE;
+    }
+    return g_file_copy(src, dst, G_FILE_COPY_OVERWRITE | G_FILE_COPY_NOFOLLOW_SYMLINKS, can, on_copy_bytes_prog, c, err);
+}
+
+static void paste_thread_fn(GTask *t, gpointer so, gpointer td, GCancellable *can) {
+    (void)so;
+    PasteTaskData *p = td;
+    guint tot = g_list_length(p->src_paths), i = 0;
+    for (GList *l = p->src_paths; l; l = l->next, i++) {
+        if (g_cancellable_is_cancelled(can)) break;
+        const char *sp = l->data;
+        if (!g_file_test(sp, G_FILE_TEST_EXISTS)) continue;
+        char *base = g_path_get_basename(sp), *dp = build_unique_destination_path(p->dest_dir, base);
+        CopyProgCtx c = { p->state, p->is_cut ? "Moving" : "Copying", base, i, tot };
+        char *lbl = g_strdup_printf("%s %u/%u: %s", c.verb, i + 1, tot, base);
+        emit_paste_prog(p->state, lbl, (double)i / (double)MAX(1u, tot));
+        g_free(lbl);
+        GFile *sf = g_file_new_for_path(sp), *df = g_file_new_for_path(dp);
+        GError *err = NULL;
+        gboolean ok = p->is_cut ? g_file_move(sf, df, G_FILE_COPY_NONE, can, on_copy_bytes_prog, &c, &err)
+                                : copy_rec_prog(sf, df, can, &c, &err);
+        if (ok) {
+            p->recorded_srcs = g_list_prepend(p->recorded_srcs, g_strdup(sp));
+            p->recorded_dsts = g_list_prepend(p->recorded_dsts, g_strdup(dp));
+        } else if (err) g_error_free(err);
+        g_object_unref(sf); g_object_unref(df); g_free(dp); g_free(base);
+    }
+    g_task_return_boolean(t, TRUE);
+}
+
+static void on_paste_done(GObject *so, GAsyncResult *res, gpointer ud) {
+    (void)so; (void)res;
+    PasteTaskData *p = ud;
+    hide_file_op_progress(p->state);
+    g_clear_object(&p->state->op_cancellable);
+    if (p->recorded_dsts) {
+        record_undo_action(p->state, p->is_cut ? UNDO_MOVE_BACK : UNDO_DELETE_COPIES,
+                           g_list_reverse(p->recorded_srcs), g_list_reverse(p->recorded_dsts));
+        if (p->state->current_path) populate_directory(p->state, p->state->current_path);
+    }
+    g_list_free_full(p->src_paths, g_free); g_free(p->dest_dir); g_free(p);
+}
+
+void bulk_paste_clipboard_items(AppState *state) {
+    if (!state || !state->clipboard_paths || !state->current_path) return;
+    PasteTaskData *p = g_new0(PasteTaskData, 1);
+    p->state = state; p->dest_dir = g_strdup(state->current_path);
+    p->src_paths = duplicate_string_list(state->clipboard_paths); p->is_cut = state->clipboard_is_cut;
+    if (state->clipboard_is_cut) {
+        g_list_free_full(state->clipboard_paths, g_free);
+        state->clipboard_paths = NULL; state->clipboard_is_cut = FALSE;
+    }
+    g_clear_object(&state->op_cancellable);
+    state->op_cancellable = g_cancellable_new();
+    show_file_op_progress(state, p->is_cut ? "Moving items..." : "Copying items...", 0.0, FALSE);
+    GTask *t = g_task_new(NULL, state->op_cancellable, on_paste_done, p);
+    g_task_set_task_data(t, p, NULL);
+    g_task_run_in_thread(t, paste_thread_fn);
+    g_object_unref(t);
+}
+
 /* --- Drag-and-Drop Destination Handler --- */
 gboolean move_dropped_files_to_directory(AppState *state,
                                          const GValue *value,
@@ -806,9 +888,10 @@ static void on_archive_subprocess_done(GObject *source_object, GAsyncResult *res
     if (GTK_IS_WINDOW(window) && gtk_widget_get_root(window) != NULL)
     {
         AppState *state = (AppState *)g_object_get_data(G_OBJECT(window), "app-state");
-        if (state && state->current_path && GTK_IS_WIDGET(state->flowbox))
-        {
-            populate_directory(state, state->current_path);
+        if (state) {
+            hide_file_op_progress(state);
+            if (state->current_path && GTK_IS_WIDGET(state->flowbox))
+                populate_directory(state, state->current_path);
         }
     }
     g_object_unref(window);
@@ -860,6 +943,7 @@ void bulk_compress_selected_items(AppState *state, gboolean use_tar_gz)
     GSubprocess *proc = g_subprocess_launcher_spawnv(launcher, (const char *const *)argv->pdata, &err);
     if (proc)
     {
+        show_file_op_progress(state, "Processing archive...", 0.0, TRUE);
         g_subprocess_wait_check_async(proc, NULL, on_archive_subprocess_done, g_object_ref(state->window));
         g_object_unref(proc);
     }
@@ -918,7 +1002,8 @@ void bulk_extract_selected_archives(AppState *state)
         GSubprocess *proc = g_subprocess_launcher_spawnv(launcher, (const char *const *)argv->pdata, &err);
         if (proc)
         {
-            g_subprocess_wait_check_async(proc, NULL, on_archive_subprocess_done, g_object_ref(state->window));
+            show_file_op_progress(state, "Processing archive...", 0.0, TRUE);
+        g_subprocess_wait_check_async(proc, NULL, on_archive_subprocess_done, g_object_ref(state->window));
             g_object_unref(proc);
         }
         else if (err)

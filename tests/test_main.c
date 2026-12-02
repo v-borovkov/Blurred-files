@@ -318,6 +318,7 @@ static void test_copy_paste_and_undo(TestFixture *fix, gconstpointer user_data)
 
     navigate_to_path(s, dest_dir, TRUE);
     bulk_paste_clipboard_items(s);
+    pump_events_ms(120);
     char *moved_path = g_build_filename(dest_dir, "report.txt", NULL);
     char *orig_path = g_build_filename(fix->work_dir, "report.txt", NULL);
     g_assert_true(g_file_test(moved_path, G_FILE_TEST_EXISTS));
@@ -536,6 +537,7 @@ static void test_duplicate_name_conflict(TestFixture *fix, gconstpointer user_da
     select_item_by_name(s, "budget.txt");
     bulk_copy_selected_items(s, FALSE);
     bulk_paste_clipboard_items(s);
+    pump_events_ms(120);
     int txt_count = 0;
     for (GtkWidget *c = gtk_widget_get_first_child(s->flowbox); c; c = gtk_widget_get_next_sibling(c))
     {
@@ -569,6 +571,7 @@ static void test_multi_file_copy_paste(TestFixture *fix, gconstpointer user_data
     bulk_copy_selected_items(s, FALSE);
     navigate_to_path(s, dest, TRUE);
     bulk_paste_clipboard_items(s);
+    pump_events_ms(120);
     char *copied_f1 = g_build_filename(dest, "f1.txt", NULL);
     char *copied_nested = g_build_filename(dest, "sub_folder", "nested.txt", NULL);
     g_assert_true(g_file_test(copied_f1, G_FILE_TEST_EXISTS));
@@ -971,6 +974,30 @@ static void test_build_file_grid_overlay(TestFixture *fix, gconstpointer user_da
     gtk_box_append(GTK_BOX(vbox), overlay);
     navigate_to_path(s, fix->work_dir, FALSE);
 }
+static void test_progress_bar_show_hide(TestFixture *fix, gconstpointer user_data)
+{
+    (void)user_data;
+    AppState *s = fix->state;
+    s->progress_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    s->progress_bar = gtk_progress_bar_new();
+    s->progress_label = gtk_label_new("");
+    gtk_box_append(GTK_BOX(s->progress_box), s->progress_label);
+    gtk_box_append(GTK_BOX(s->progress_box), s->progress_bar);
+    GtkWidget *vbox = gtk_window_get_child(GTK_WINDOW(fix->window));
+    gtk_box_append(GTK_BOX(vbox), s->progress_box);
+
+    show_file_op_progress(s, "Copying 1/2...", 0.5, FALSE);
+    g_assert_true(gtk_widget_get_visible(s->progress_box));
+    g_assert_cmpstr(gtk_label_get_text(GTK_LABEL(s->progress_label)), ==, "Copying 1/2...");
+
+    show_file_op_progress(s, "Extracting...", 0.0, TRUE);
+    g_assert_cmpuint(s->progress_pulse_id, >, 0);
+
+    hide_file_op_progress(s);
+    g_assert_false(gtk_widget_get_visible(s->progress_box));
+    g_assert_cmpuint(s->progress_pulse_id, ==, 0);
+}
+
 int main(int argc, char **argv)
 {
     g_mkdir_with_parents(g_get_user_cache_dir(), 0755);
@@ -1018,6 +1045,7 @@ int main(int argc, char **argv)
     g_test_add("/fs/drag_drop_move_into_directory", TestFixture, NULL, fixture_setup, test_drag_drop_move_into_directory, fixture_teardown);
     g_test_add("/ui/keyboard_shortcuts_smoke", TestFixture, NULL, fixture_setup, test_keyboard_shortcuts_smoke, fixture_teardown);
     g_test_add("/ui/build_file_grid_overlay", TestFixture, NULL, fixture_setup, test_build_file_grid_overlay, fixture_teardown);
+    g_test_add("/ui/progress_bar_show_hide", TestFixture, NULL, fixture_setup, test_progress_bar_show_hide, fixture_teardown);
     g_test_add_func("/ui/cairo_squircle_render", test_cairo_squircle_render);
     int res = g_test_run();
     remove_dir_recursive(base_tmp);
