@@ -998,6 +998,16 @@ static void test_progress_bar_show_hide(TestFixture *fix, gconstpointer user_dat
     g_assert_cmpuint(s->progress_pulse_id, ==, 0);
 }
 
+static void test_portal_chooser_smoke(TestFixture *fix, gconstpointer user_data)
+{
+    (void)user_data;
+    GtkWidget *w = open_portal_chooser_dialog(NULL, "Choose File", fix->work_dir, "out.txt", TRUE, FALSE, FALSE, NULL);
+    g_assert_nonnull(w);
+    pump_events_ms(40);
+    gtk_window_destroy(GTK_WINDOW(w));
+    pump_events_ms(20);
+}
+
 int main(int argc, char **argv)
 {
     g_mkdir_with_parents(g_get_user_cache_dir(), 0755);
@@ -1046,6 +1056,7 @@ int main(int argc, char **argv)
     g_test_add("/ui/keyboard_shortcuts_smoke", TestFixture, NULL, fixture_setup, test_keyboard_shortcuts_smoke, fixture_teardown);
     g_test_add("/ui/build_file_grid_overlay", TestFixture, NULL, fixture_setup, test_build_file_grid_overlay, fixture_teardown);
     g_test_add("/ui/progress_bar_show_hide", TestFixture, NULL, fixture_setup, test_progress_bar_show_hide, fixture_teardown);
+    g_test_add("/ui/portal_chooser_smoke", TestFixture, NULL, fixture_setup, test_portal_chooser_smoke, fixture_teardown);
     g_test_add_func("/ui/cairo_squircle_render", test_cairo_squircle_render);
     int res = g_test_run();
     remove_dir_recursive(base_tmp);

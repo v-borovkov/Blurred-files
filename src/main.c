@@ -39,6 +39,8 @@ int main(int argc, char **argv)
     gboolean desktop_mode = FALSE;
     for (int i = 1; i < argc; i++)
     {
+        if (g_strcmp0(argv[i], "--portal") == 0)
+            return run_portal_mode(argc, argv);
         if (g_strcmp0(argv[i], "--desktop") == 0)
         {
             desktop_mode = TRUE;

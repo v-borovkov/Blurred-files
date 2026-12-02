@@ -186,5 +186,7 @@ void activate_app_with_path(GtkApplication *app, const char *initial_path);
 
 /* ui_desktop.c */
 void activate_desktop_mode(GtkApplication *app, gpointer user_data);
+int run_portal_mode(int argc, char **argv);
+GtkWidget *open_portal_chooser_dialog(GtkApplication *app, const char *title, const char *start_dir, const char *suggested_name, gboolean is_save, gboolean multiple, gboolean directory, GDBusMethodInvocation *invocation);
 
 #endif /* APP_H */
