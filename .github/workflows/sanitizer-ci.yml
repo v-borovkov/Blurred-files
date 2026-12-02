@@ -125,7 +125,7 @@ jobs:
       - name: Install Tumbleweed Build Dependencies
         run: |
           for i in 1 2 3 4 5; do
-            zypper --non-interactive refresh && break
+            zypper --non-interactive --gpg-auto-import-keys refresh && zypper --non-interactive se -x gcc >/dev/null 2>&1 && break
             zypper clean -a
             sleep 15
           done
