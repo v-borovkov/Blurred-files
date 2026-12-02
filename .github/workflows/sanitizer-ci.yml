@@ -124,7 +124,11 @@ jobs:
 
       - name: Install Tumbleweed Build Dependencies
         run: |
-          zypper --non-interactive refresh
+          for i in 1 2 3 4 5; do
+            zypper --non-interactive refresh && break
+            zypper clean -a
+            sleep 15
+          done
           zypper --non-interactive install --allow-downgrade -y \
             gcc \
             make \
