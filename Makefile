@@ -54,7 +54,7 @@ install: $(TARGET)
 	install -Dm644 blurred_files.desktop $(DESTDIR)$(APPDIR)/blurred_files.desktop
 	install -Dm644 data/blurred.portal $(DESTDIR)$(PREFIX)/share/xdg-desktop-portal/portals/blurred.portal
 	install -Dm644 data/blurred.portal $(DESTDIR)/usr/share/xdg-desktop-portal/portals/blurred.portal
-	install -Dm644 data/org.freedesktop.impl.portal.desktop.blurred.service $(DESTDIR)$(PREFIX)/share/dbus-1/services/org.freedesktop.impl.portal.desktop.blurred.service
+	install -Dm644 data/org.freedesktop.impl.portal.desktop.blurred.service $(DESTDIR)/usr/share/dbus-1/services/org.freedesktop.impl.portal.desktop.blurred.service
 	gtk-update-icon-cache -f -t $(DESTDIR)$(PREFIX)/share/icons/hicolor 2>/dev/null || true
 	update-desktop-database $(DESTDIR)$(APPDIR) 2>/dev/null || true
 

@@ -449,99 +449,117 @@ static const char *PORTAL_XML =
     "</node>";
 
 static void on_portal_method_call(GDBusConnection *conn,
-const gchar *sender,
-const gchar *obj_path,
-const gchar *iface_name,
-const gchar *method_name,
-GVariant *parameters,
-GDBusMethodInvocation *invocation,
-gpointer user_data)
+                                  const gchar *sender,
+                                  const gchar *obj_path,
+                                  const gchar *iface_name,
+                                  const gchar *method_name,
+                                  GVariant *parameters,
+                                  GDBusMethodInvocation *invocation,
+                                  gpointer user_data)
 {
-(void)conn;
-(void)sender;
-(void)obj_path;
-(void)iface_name;
-GtkApplication *app = GTK_APPLICATION(user_data);
-const char *handle = NULL, *app_id = NULL, *parent = NULL, *title = NULL;
-GVariant *opts = NULL;
-g_variant_get(parameters, "(&o&s&s&s@a{sv})", &handle, &app_id, &parent, &title, &opts);
-gboolean is_save = (g_strcmp0(method_name, "SaveFile") == 0);
-gboolean multiple = FALSE;
-gboolean directory = FALSE;
-const char *cur_name = NULL;
-char *start_dir = NULL;
-if (opts)
-{
-g_variant_lookup(opts, "multiple", "b", &multiple);
-g_variant_lookup(opts, "directory", "b", &directory);
-g_variant_lookup(opts, "current_name", "&s", &cur_name);
-const gchar *folder_bytes = NULL;
-if (g_variant_lookup(opts, "current_folder", "^&ay", &folder_bytes) && folder_bytes && *folder_bytes)
-start_dir = g_strdup(folder_bytes);
-g_variant_unref(opts);
+    (void)conn;
+    (void)sender;
+    (void)obj_path;
+    (void)iface_name;
+    (void)user_data;
+    const char *handle = NULL, *app_id = NULL, *parent = NULL, *title = NULL;
+    GVariant *opts = NULL;
+    g_variant_get(parameters, "(&o&s&s&s@a{sv})", &handle, &app_id, &parent, &title, &opts);
+    gboolean is_save = (g_strcmp0(method_name, "SaveFile") == 0);
+    gboolean multiple = FALSE;
+    gboolean directory = FALSE;
+    const char *cur_name = NULL;
+    char *start_dir = NULL;
+    if (opts)
+    {
+        g_variant_lookup(opts, "multiple", "b", &multiple);
+        g_variant_lookup(opts, "directory", "b", &directory);
+        g_variant_lookup(opts, "current_name", "&s", &cur_name);
+        const gchar *folder_bytes = NULL;
+        if (g_variant_lookup(opts, "current_folder", "^&ay", &folder_bytes) && folder_bytes && *folder_bytes)
+            start_dir = g_strdup(folder_bytes);
+        g_variant_unref(opts);
+    }
+    if (!gtk_is_initialized())
+    {
+        if (!g_getenv("WAYLAND_DISPLAY"))
+        {
+            g_autofree char *sock = g_build_filename(g_get_user_runtime_dir(), "wayland-1", NULL);
+            if (g_file_test(sock, G_FILE_TEST_EXISTS))
+                g_setenv("WAYLAND_DISPLAY", "wayland-1", TRUE);
+            else
+                g_setenv("WAYLAND_DISPLAY", "wayland-0", TRUE);
+        }
+        gtk_init();
+        blurred_theme_init();
+    }
+    open_portal_chooser_dialog(NULL, title, start_dir, cur_name, is_save, multiple, directory, invocation);
+    g_free(start_dir);
 }
-open_portal_chooser_dialog(app, title, start_dir, cur_name, is_save, multiple, directory, invocation);
-g_free(start_dir);
-}
+
 static const GDBusInterfaceVTable portal_vtable = {
-.method_call = on_portal_method_call,
-.get_property = NULL,
-.set_property = NULL,
+    .method_call = on_portal_method_call,
+    .get_property = NULL,
+    .set_property = NULL,
 };
+
 static GDBusNodeInfo *g_portal_node_info = NULL;
+
 static void on_portal_bus_acquired(GDBusConnection *conn, const gchar *name, gpointer user_data)
 {
-(void)name;
-GError *err = NULL;
-if (!g_portal_node_info)
-g_portal_node_info = g_dbus_node_info_new_for_xml(PORTAL_XML, &err);
-if (err)
+    (void)name;
+    GError *err = NULL;
+    if (!g_portal_node_info)
+        g_portal_node_info = g_dbus_node_info_new_for_xml(PORTAL_XML, &err);
+    if (err)
+    {
+        g_warning("Portal XML parse failed: %s", err->message);
+        g_clear_error(&err);
+        return;
+    }
+    if (g_portal_node_info && g_portal_node_info->interfaces && g_portal_node_info->interfaces[0])
+    {
+        g_dbus_connection_register_object(conn,
+                                          "/org/freedesktop/portal/desktop",
+                                          g_dbus_interface_info_ref(g_portal_node_info->interfaces[0]),
+                                          &portal_vtable,
+                                          user_data,
+                                          (GDestroyNotify)g_dbus_interface_info_unref,
+                                          &err);
+        if (err)
+        {
+            g_warning("Portal object register failed: %s", err->message);
+            g_clear_error(&err);
+        }
+    }
+}
+
+static void on_portal_name_lost(GDBusConnection *conn, const gchar *name, gpointer user_data)
 {
-g_warning("Portal XML parse failed: %s", err->message);
-g_clear_error(&err);
-return;
+    (void)conn;
+    (void)name;
+    GMainLoop *loop = (GMainLoop *)user_data;
+    if (loop && g_main_loop_is_running(loop))
+        g_main_loop_quit(loop);
 }
-if (g_portal_node_info && g_portal_node_info->interfaces && g_portal_node_info->interfaces[0])
-{
-g_dbus_connection_register_object(conn,
-"/org/freedesktop/portal/desktop",
-g_dbus_interface_info_ref(g_portal_node_info->interfaces[0]),
-&portal_vtable,
-user_data,
-(GDestroyNotify)g_dbus_interface_info_unref,
-&err);
-if (err)
-{
-g_warning("Portal object register failed: %s", err->message);
-g_clear_error(&err);
-}
-}
-}
-static void on_portal_activate(GtkApplication *app, gpointer user_data)
-{
-(void)user_data;
-blurred_theme_init();
-g_application_hold(G_APPLICATION(app));
-GDBusConnection *conn = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, NULL);
-if (conn)
-{
-on_portal_bus_acquired(conn, "org.freedesktop.impl.portal.desktop.blurred", app);
-g_bus_own_name_on_connection(conn,
-"org.freedesktop.impl.portal.desktop.blurred",
-G_BUS_NAME_OWNER_FLAGS_REPLACE,
-NULL,
-NULL,
-app,
-NULL);
-}
-}
+
 int run_portal_mode(int argc, char **argv)
 {
-(void)argc;
-(void)argv;
-GtkApplication *app = gtk_application_new("com.github.blurredfiles.portal", G_APPLICATION_NON_UNIQUE);
-g_signal_connect(app, "activate", G_CALLBACK(on_portal_activate), NULL);
-int status = g_application_run(G_APPLICATION(app), 0, NULL);
-g_object_unref(app);
-return status;
+    (void)argc;
+    (void)argv;
+    g_setenv("GTK_USE_PORTAL", "0", TRUE);
+
+    GMainLoop *loop = g_main_loop_new(NULL, FALSE);
+    guint owner_id = g_bus_own_name(G_BUS_TYPE_SESSION,
+                                    "org.freedesktop.impl.portal.desktop.blurred",
+                                    G_BUS_NAME_OWNER_FLAGS_REPLACE,
+                                    on_portal_bus_acquired,
+                                    NULL,
+                                    on_portal_name_lost,
+                                    loop,
+                                    NULL);
+    g_main_loop_run(loop);
+    g_bus_unown_name(owner_id);
+    g_main_loop_unref(loop);
+    return 0;
 }

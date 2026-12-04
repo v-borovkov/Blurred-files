@@ -1,4 +1,4 @@
-[D-Bus Service]
+[D-BUS Service]
 Name=org.freedesktop.impl.portal.desktop.blurred
-Exec=/usr/local/bin/blurred_files --portal
+Exec=/usr/libexec/xdg-desktop-portal-blurred
 SystemdService=blurred-files-portal.service

@@ -44,6 +44,8 @@ rm -f %{buildroot}%{_datadir}/applications/intent.cache
 /usr/bin/update-desktop-database %{_datadir}/applications &> /dev/null || :
 
 %files
+/usr/share/dbus-1/services/org.freedesktop.impl.portal.desktop.blurred.service
+/usr/share/xdg-desktop-portal/portals/blurred.portal
 %license LICENSE
 %doc readme.md
 %{_bindir}/blurred_files

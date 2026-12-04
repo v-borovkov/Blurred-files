@@ -1,0 +1,9 @@
+[Unit]
+Description=Blurred Files XDG Desktop Portal
+PartOf=graphical-session.target
+After=graphical-session.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/blurred_files --portal
