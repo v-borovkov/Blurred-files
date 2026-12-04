@@ -1,0 +1,4 @@
+[portal]
+DBusName=org.freedesktop.impl.portal.desktop.blurred
+Interfaces=org.freedesktop.impl.portal.FileChooser;
+UseIn=Wayfire;wayfire;
