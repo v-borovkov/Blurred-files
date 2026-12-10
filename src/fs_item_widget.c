@@ -24,18 +24,6 @@ static void destroy_item_data(gpointer data)
     free_item_data(data, NULL);
 }
 
-static gboolean is_supported_archive_name(const char *name)
-{
-    if (!name)
-        return FALSE;
-    return g_str_has_suffix(name, ".zip") ||
-           g_str_has_suffix(name, ".tar.gz") ||
-           g_str_has_suffix(name, ".tgz") ||
-           g_str_has_suffix(name, ".tar.xz") ||
-           g_str_has_suffix(name, ".tar.bz2") ||
-           g_str_has_suffix(name, ".tar");
-}
-
 static void open_item_action(ItemData *id)
 {
     if (id->is_dir)
@@ -58,6 +46,12 @@ static void open_item_action(ItemData *id)
     if (id->state && id->state->is_portal_chooser)
     {
         portal_confirm_selected_file(id->state, id->full_path);
+        return;
+    }
+
+    if (is_supported_archive_name(id->display_name))
+    {
+        show_archive_preview_dialog(id->state, id->full_path);
         return;
     }
 

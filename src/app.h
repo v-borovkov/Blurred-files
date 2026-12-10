@@ -53,6 +53,7 @@ typedef struct
     GtkWidget *progress_label;
     GCancellable *op_cancellable;
     guint progress_pulse_id;
+    guint op_generation;
     GtkWidget *pinned_box;
     GtkWidget *drives_box;
     GtkWidget *root_btn;
@@ -114,12 +115,19 @@ typedef struct
 
     /* Rubberband selection state */
     gboolean is_selecting;
+    gboolean sel_additive;
     double sel_start_x;
     double sel_start_y;
+    GHashTable *sel_base_paths;
+
+    /* Drag-to-edge auto-scroll state */
+    guint drag_scroll_timer_id;
+    double drag_scroll_speed;
 } AppState;
 
 /* squircle.c */
 void on_draw_squircle_bg(GtkDrawingArea *area, cairo_t *cr, int width, int height, gpointer data);
+void on_draw_modal_squircle(GtkDrawingArea *area, cairo_t *cr, int width, int height, gpointer data);
 
 /* fs_nav.c */
 void navigate_to_path(AppState *state, const char *path, gboolean record_history);
@@ -137,12 +145,15 @@ void clear_item_selection(AppState *state);
 void select_all_items(AppState *state);
 GList *get_selected_paths(AppState *state);
 void bulk_copy_selected_items(AppState *state, gboolean is_cut);
+guint clipboard_available_file_count(AppState *state);
 void bulk_paste_clipboard_items(AppState *state);
 void bulk_trash_selected_items(AppState *state);
 void bulk_restore_selected_trash_items(AppState *state);
 void empty_trash_completely(AppState *state);
 gboolean move_dropped_files_to_directory(AppState *state, const GValue *value, const char *dest_dir, gboolean to_trash);
 void bulk_compress_selected_items(AppState *state, gboolean use_tar_gz);
+gboolean is_supported_archive_name(const char *name);
+void show_archive_preview_dialog(AppState *state, const char *archive_path);
 void bulk_extract_selected_archives(AppState *state);
 void record_undo_action(AppState *state, UndoType type, GList *src_paths, GList *dst_paths);
 void perform_undo(AppState *state);

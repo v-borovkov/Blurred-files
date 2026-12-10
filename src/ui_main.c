@@ -694,9 +694,10 @@ void activate_app_with_path(GtkApplication *app, const char *initial_path)
     gtk_widget_add_css_class(prog_lbl, "file-op-progress-label");
     gtk_widget_set_halign(prog_lbl, GTK_ALIGN_START);
     gtk_label_set_ellipsize(GTK_LABEL(prog_lbl), PANGO_ELLIPSIZE_MIDDLE);
-    gtk_widget_set_size_request(prog_lbl, 240, -1);
+    gtk_widget_set_size_request(prog_lbl, 165, -1);
 
     GtkWidget *prog_bar = gtk_progress_bar_new();
+    gtk_progress_bar_set_show_text(GTK_PROGRESS_BAR(prog_bar), TRUE);
     gtk_widget_add_css_class(prog_bar, "file-op-progressbar");
     gtk_widget_set_hexpand(prog_bar, TRUE);
     gtk_widget_set_valign(prog_bar, GTK_ALIGN_CENTER);

@@ -366,10 +366,10 @@ static void on_grid_bg_right_clicked(GtkGestureClick *gesture, int n_press, doub
     }
     else
     {
-        if (state->clipboard_paths != NULL)
+        guint clip_cnt = clipboard_available_file_count(state);
+        if (clip_cnt > 0)
         {
-            guint count = g_list_length(state->clipboard_paths);
-            char *paste_lbl = g_strdup_printf("Paste %u Item%s", count, count > 1 ? "s" : "");
+            char *paste_lbl = g_strdup_printf("Paste %u Item%s", clip_cnt, clip_cnt > 1 ? "s" : "");
             GtkWidget *btn_paste = gtk_button_new_with_label(paste_lbl);
             gtk_widget_add_css_class(btn_paste, "context-menu-btn");
             g_signal_connect(btn_paste, "clicked", G_CALLBACK(on_bg_paste_clicked), state);
@@ -420,81 +420,78 @@ static gboolean on_grid_bg_drop(GtkDropTarget *target, const GValue *value, doub
         return FALSE;
     return move_dropped_files_to_directory(state, value, state->current_path, is_current_dir_trash(state));
 }
-/* --- Whitespace-Only Rubberband Rectangle Selection --- */
+/* --- Whitespace-Only Rubberband Rectangle Selection (Shift = L-Shape Additive) --- */
 static void on_drag_begin(GtkGestureDrag *gesture, double start_x, double start_y, gpointer user_data)
 {
     AppState *state = (AppState *)user_data;
     GtkWidget *picked = gtk_widget_pick(state->grid_overlay, start_x, start_y, GTK_PICK_DEFAULT);
-    if (picked && gtk_widget_get_ancestor(picked, GTK_TYPE_BUTTON) != NULL)
-    {
+    if (picked && gtk_widget_get_ancestor(picked, GTK_TYPE_BUTTON) != NULL) {
         state->is_selecting = FALSE;
         gtk_gesture_set_state(GTK_GESTURE(gesture), GTK_EVENT_SEQUENCE_DENIED);
         return;
     }
+    GdkModifierType mods = gtk_event_controller_get_current_event_state(GTK_EVENT_CONTROLLER(gesture));
+    state->sel_additive = ((mods & GDK_SHIFT_MASK) != 0);
     state->is_selecting = TRUE;
     state->sel_start_x = start_x;
     state->sel_start_y = start_y;
-    clear_item_selection(state);
+
+    g_clear_pointer(&state->sel_base_paths, g_hash_table_destroy);
+    if (state->sel_additive) {
+        state->sel_base_paths = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+        GList *cur = get_selected_paths(state);
+        for (GList *l = cur; l != NULL; l = l->next)
+            g_hash_table_add(state->sel_base_paths, l->data);
+        g_list_free(cur);
+    } else {
+        clear_item_selection(state);
+    }
+
     gtk_widget_set_margin_start(state->selection_box, (int)start_x);
     gtk_widget_set_margin_top(state->selection_box, (int)start_y);
     gtk_widget_set_size_request(state->selection_box, 1, 1);
     gtk_widget_set_visible(state->selection_box, TRUE);
 }
+
 static void on_drag_update(GtkGestureDrag *gesture, double offset_x, double offset_y, gpointer user_data)
 {
     (void)gesture;
     AppState *state = (AppState *)user_data;
-    if (!state->is_selecting)
-        return;
+    if (!state->is_selecting) return;
     double rx = (offset_x >= 0) ? state->sel_start_x : (state->sel_start_x + offset_x);
     double ry = (offset_y >= 0) ? state->sel_start_y : (state->sel_start_y + offset_y);
-    double rw = fabs(offset_x);
-    double rh = fabs(offset_y);
-    if (rx < 0)
-    {
-        rw += rx;
-        rx = 0;
-    }
-    if (ry < 0)
-    {
-        rh += ry;
-        ry = 0;
-    }
+    double rw = fabs(offset_x), rh = fabs(offset_y);
+    if (rx < 0) { rw += rx; rx = 0; }
+    if (ry < 0) { rh += ry; ry = 0; }
+
     gtk_widget_set_margin_start(state->selection_box, (int)rx);
     gtk_widget_set_margin_top(state->selection_box, (int)ry);
     gtk_widget_set_size_request(state->selection_box, (int)rw, (int)rh);
+
     graphene_rect_t sel_rect = GRAPHENE_RECT_INIT((float)rx, (float)ry, (float)rw, (float)rh);
-    for (GtkWidget *child = gtk_widget_get_first_child(state->flowbox);
-         child != NULL;
-         child = gtk_widget_get_next_sibling(child))
-    {
-        GtkWidget *btn = gtk_flow_box_child_get_child(GTK_FLOW_BOX_CHILD(child));
-        if (!btn)
-            continue;
+    for (GtkWidget *c = gtk_widget_get_first_child(state->flowbox); c; c = gtk_widget_get_next_sibling(c)) {
+        GtkWidget *btn = gtk_flow_box_child_get_child(GTK_FLOW_BOX_CHILD(c));
+        if (!btn) continue;
+        const char *fp = g_object_get_data(G_OBJECT(btn), "full-path");
+        gboolean in_base = (state->sel_additive && state->sel_base_paths && fp &&
+                            g_hash_table_contains(state->sel_base_paths, fp));
         graphene_rect_t bounds;
-        if (gtk_widget_compute_bounds(btn, state->grid_overlay, &bounds))
-        {
-            if (graphene_rect_intersection(&sel_rect, &bounds, NULL))
-            {
-                gtk_widget_add_css_class(btn, "selected");
-            }
-            else
-            {
-                gtk_widget_remove_css_class(btn, "selected");
-            }
-        }
+        gboolean in_rect = (gtk_widget_compute_bounds(btn, state->grid_overlay, &bounds) &&
+                            graphene_rect_intersection(&sel_rect, &bounds, NULL));
+        if (in_base || in_rect) gtk_widget_add_css_class(btn, "selected");
+        else gtk_widget_remove_css_class(btn, "selected");
     }
     update_status_bar(state);
 }
+
 static void on_drag_end(GtkGestureDrag *gesture, double offset_x, double offset_y, gpointer user_data)
 {
-    (void)gesture;
-    (void)offset_x;
-    (void)offset_y;
+    (void)gesture; (void)offset_x; (void)offset_y;
     AppState *state = (AppState *)user_data;
-    if (!state->is_selecting)
-        return;
+    if (!state->is_selecting) return;
     state->is_selecting = FALSE;
+    state->sel_additive = FALSE;
+    g_clear_pointer(&state->sel_base_paths, g_hash_table_destroy);
     gtk_widget_set_visible(state->selection_box, FALSE);
     update_status_bar(state);
 }
@@ -855,6 +852,67 @@ static void on_files_vadj_updated(GtkAdjustment *vadj, gpointer user_data)
     }
 }
 
+/* --- Drag-to-Top / Bottom Edge Auto-Scroll --- */
+static gboolean on_drag_edge_scroll_tick(gpointer user_data)
+{
+    AppState *state = (AppState *)user_data;
+    if (!state || !state->scrolled || !GTK_IS_SCROLLED_WINDOW(state->scrolled) || fabs(state->drag_scroll_speed) < 0.1) {
+        if (state) state->drag_scroll_timer_id = 0;
+        return G_SOURCE_REMOVE;
+    }
+    GtkAdjustment *vadj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(state->scrolled));
+    if (!vadj) {
+        state->drag_scroll_timer_id = 0;
+        return G_SOURCE_REMOVE;
+    }
+    double val = gtk_adjustment_get_value(vadj);
+    double upper = gtk_adjustment_get_upper(vadj);
+    double page = gtk_adjustment_get_page_size(vadj);
+    double next_val = CLAMP(val + state->drag_scroll_speed, 0.0, MAX(0.0, upper - page));
+    gtk_adjustment_set_value(vadj, next_val);
+    return G_SOURCE_CONTINUE;
+}
+
+static void stop_drag_edge_scroll(AppState *state)
+{
+    if (!state) return;
+    state->drag_scroll_speed = 0.0;
+    if (state->drag_scroll_timer_id != 0) {
+        g_source_remove(state->drag_scroll_timer_id);
+        state->drag_scroll_timer_id = 0;
+    }
+}
+
+static void on_scrolled_drag_motion(GtkDropControllerMotion *ctrl, double x, double y, gpointer user_data)
+{
+    (void)ctrl; (void)x;
+    AppState *state = (AppState *)user_data;
+    if (!state || !state->scrolled) return;
+    int h = gtk_widget_get_height(state->scrolled);
+    const double edge_zone = 56.0;
+    if (h <= 0) { stop_drag_edge_scroll(state); return; }
+
+    if (y >= 0.0 && y < edge_zone) {
+        double ratio = 1.0 - (y / edge_zone);
+        state->drag_scroll_speed = -(4.0 + 18.0 * ratio);
+        if (state->drag_scroll_timer_id == 0)
+            state->drag_scroll_timer_id = g_timeout_add(16, on_drag_edge_scroll_tick, state);
+    } else if (y > (double)h - edge_zone && y <= (double)h) {
+        double ratio = (y - ((double)h - edge_zone)) / edge_zone;
+        state->drag_scroll_speed = 4.0 + 18.0 * ratio;
+        if (state->drag_scroll_timer_id == 0)
+            state->drag_scroll_timer_id = g_timeout_add(16, on_drag_edge_scroll_tick, state);
+    } else {
+        stop_drag_edge_scroll(state);
+    }
+}
+
+static void on_scrolled_drag_leave(GtkDropControllerMotion *ctrl, gpointer user_data)
+{
+    (void)ctrl;
+    stop_drag_edge_scroll((AppState *)user_data);
+}
+
 /* --- Shared File Grid & Marquee Overlay Builder --- */
 GtkWidget *build_file_grid_overlay(AppState *state)
 {
@@ -866,6 +924,11 @@ GtkWidget *build_file_grid_overlay(AppState *state)
     gtk_scrolled_window_set_propagate_natural_width(GTK_SCROLLED_WINDOW(scrolled), FALSE);
     gtk_widget_set_vexpand(scrolled, TRUE);
     state->scrolled = scrolled;
+    GtkDropControllerMotion *drag_scroll_ctrl = GTK_DROP_CONTROLLER_MOTION(gtk_drop_controller_motion_new());
+    g_signal_connect(drag_scroll_ctrl, "enter", G_CALLBACK(on_scrolled_drag_motion), state);
+    g_signal_connect(drag_scroll_ctrl, "motion", G_CALLBACK(on_scrolled_drag_motion), state);
+    g_signal_connect(drag_scroll_ctrl, "leave", G_CALLBACK(on_scrolled_drag_leave), state);
+    gtk_widget_add_controller(scrolled, GTK_EVENT_CONTROLLER(drag_scroll_ctrl));
     GtkWidget *flowbox = gtk_flow_box_new();
     gtk_widget_set_halign(flowbox, GTK_ALIGN_FILL);
     gtk_widget_set_valign(flowbox, GTK_ALIGN_START);

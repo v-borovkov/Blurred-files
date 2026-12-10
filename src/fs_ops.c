@@ -5,42 +5,57 @@
 static gboolean on_progress_pulse_tick(gpointer user_data)
 {
     AppState *state = (AppState *)user_data;
-    if (!state || !state->progress_bar || !gtk_widget_get_visible(state->progress_box))
+    if (!state || !state->progress_box || !gtk_widget_get_visible(state->progress_box)) {
+        if (state) state->progress_pulse_id = 0;
         return G_SOURCE_REMOVE;
+    }
     gtk_progress_bar_pulse(GTK_PROGRESS_BAR(state->progress_bar));
     return G_SOURCE_CONTINUE;
 }
 
 void show_file_op_progress(AppState *state, const char *text, double fraction, gboolean pulse)
 {
-    if (!state || !state->progress_box) return;
-    if (state->progress_label && text)
-        gtk_label_set_text(GTK_LABEL(state->progress_label), text);
-    gtk_widget_set_visible(state->progress_box, TRUE);
+    if (!state || !state->progress_box || !GTK_IS_WIDGET(state->progress_box)) return;
     if (pulse) {
+        if (state->progress_label && text)
+            gtk_label_set_text(GTK_LABEL(state->progress_label), text);
+        gtk_widget_set_visible(state->progress_box, TRUE);
         gtk_progress_bar_pulse(GTK_PROGRESS_BAR(state->progress_bar));
         if (state->progress_pulse_id == 0)
             state->progress_pulse_id = g_timeout_add(90, on_progress_pulse_tick, state);
-    } else {
-        if (state->progress_pulse_id > 0) {
-            g_source_remove(state->progress_pulse_id);
-            state->progress_pulse_id = 0;
-        }
-        gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(state->progress_bar), CLAMP(fraction, 0.0, 1.0));
+        return;
     }
+    if (state->progress_pulse_id > 0) {
+        g_source_remove(state->progress_pulse_id);
+        state->progress_pulse_id = 0;
+    }
+    double clamped = CLAMP(fraction, 0.0, 1.0);
+    if (state->progress_label && text)
+        gtk_label_set_text(GTK_LABEL(state->progress_label), text);
+    if (state->progress_bar && GTK_IS_PROGRESS_BAR(state->progress_bar)) {
+        char pct[16];
+        g_snprintf(pct, sizeof(pct), "%d%%", (int)(clamped * 100.0 + 0.5));
+        gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(state->progress_bar), clamped);
+        gtk_progress_bar_set_text(GTK_PROGRESS_BAR(state->progress_bar), pct);
+    }
+    gtk_widget_set_visible(state->progress_box, TRUE);
 }
 
 void hide_file_op_progress(AppState *state)
 {
     if (!state) return;
+    state->op_generation++;
     if (state->progress_pulse_id > 0) {
         g_source_remove(state->progress_pulse_id);
         state->progress_pulse_id = 0;
     }
-    if (state->progress_box)
+    if (state->progress_bar && GTK_IS_PROGRESS_BAR(state->progress_bar)) {
+        gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(state->progress_bar), 0.0);
+        gtk_progress_bar_set_text(GTK_PROGRESS_BAR(state->progress_bar), "");
+    }
+    if (state->progress_box && GTK_IS_WIDGET(state->progress_box))
         gtk_widget_set_visible(state->progress_box, FALSE);
 }
-
 
 /* --- Selection Helpers --- */
 void clear_item_selection(AppState *state)
@@ -447,24 +462,62 @@ void perform_redo(AppState *state)
     }
 }
 /* --- Copy / Cut / Paste --- */
+static GList *g_shared_clip_paths = NULL;
+static gboolean g_shared_clip_is_cut = FALSE;
+
+static GList *resolve_clipboard_paths(AppState *state, gboolean *out_is_cut)
+{
+    if (state && state->clipboard_paths) {
+        if (out_is_cut) *out_is_cut = state->clipboard_is_cut;
+        return duplicate_string_list(state->clipboard_paths);
+    }
+    if (g_shared_clip_paths) {
+        if (out_is_cut) *out_is_cut = g_shared_clip_is_cut;
+        return duplicate_string_list(g_shared_clip_paths);
+    }
+    if (out_is_cut) *out_is_cut = FALSE;
+    return NULL;
+}
+
+guint clipboard_available_file_count(AppState *state)
+{
+    GList *list = resolve_clipboard_paths(state, NULL);
+    if (list) {
+        guint n = g_list_length(list);
+        g_list_free_full(list, g_free);
+        return n;
+    }
+    GdkClipboard *cb = gdk_display_get_clipboard(gdk_display_get_default());
+    GdkContentFormats *fmts = cb ? gdk_clipboard_get_formats(cb) : NULL;
+    if (fmts && (gdk_content_formats_contain_gtype(fmts, GDK_TYPE_FILE_LIST) ||
+                 gdk_content_formats_contain_mime_type(fmts, "text/uri-list")))
+        return 1;
+    return 0;
+}
+
 void bulk_copy_selected_items(AppState *state, gboolean is_cut)
 {
     GList *paths = get_selected_paths(state);
-    if (!paths)
-        return;
+    if (!paths) return;
     g_list_free_full(state->clipboard_paths, g_free);
-    state->clipboard_paths = paths;
+    state->clipboard_paths = duplicate_string_list(paths);
     state->clipboard_is_cut = is_cut;
-    GString *joined = g_string_new(NULL);
+
+    g_list_free_full(g_shared_clip_paths, g_free);
+    g_shared_clip_paths = duplicate_string_list(paths);
+    g_shared_clip_is_cut = is_cut;
+
+    GSList *gfiles = NULL;
     for (GList *l = paths; l != NULL; l = l->next)
-    {
-        if (joined->len > 0)
-            g_string_append_c(joined, '\n');
-        g_string_append(joined, (const char *)l->data);
-    }
+        gfiles = g_slist_prepend(gfiles, g_file_new_for_path((const char *)l->data));
+    gfiles = g_slist_reverse(gfiles);
+
+    GdkFileList *fl = gdk_file_list_new_from_list(gfiles);
     GdkClipboard *clipboard = gdk_display_get_clipboard(gdk_display_get_default());
-    gdk_clipboard_set_text(clipboard, joined->str);
-    g_string_free(joined, TRUE);
+    gdk_clipboard_set(clipboard, GDK_TYPE_FILE_LIST, fl);
+    g_boxed_free(GDK_TYPE_FILE_LIST, fl);
+    g_slist_free_full(gfiles, g_object_unref);
+    g_list_free_full(paths, g_free);
 }
 static char *build_unique_destination_path(const char *dest_dir, const char *basename)
 {
@@ -498,18 +551,20 @@ typedef struct {
     GList *recorded_srcs; GList *recorded_dsts;
 } PasteTaskData;
 
-typedef struct { AppState *state; char *label; double fraction; } PasteProgMsg;
+typedef struct { AppState *state; guint gen; char *label; double fraction; } PasteProgMsg;
 
 static gboolean on_paste_prog_idle(gpointer d) {
     PasteProgMsg *m = d;
-    show_file_op_progress(m->state, m->label, m->fraction, FALSE);
+    if (m->state && m->gen == m->state->op_generation)
+        show_file_op_progress(m->state, m->label, m->fraction, FALSE);
     g_free(m->label); g_free(m);
     return G_SOURCE_REMOVE;
 }
 
 static void emit_paste_prog(AppState *s, const char *lbl, double f) {
+    if (!s) return;
     PasteProgMsg *m = g_new0(PasteProgMsg, 1);
-    m->state = s; m->label = g_strdup(lbl); m->fraction = f;
+    m->state = s; m->gen = s->op_generation; m->label = g_strdup(lbl); m->fraction = f;
     g_idle_add(on_paste_prog_idle, m);
 }
 
@@ -586,22 +641,51 @@ static void on_paste_done(GObject *so, GAsyncResult *res, gpointer ud) {
     g_list_free_full(p->src_paths, g_free); g_free(p->dest_dir); g_free(p);
 }
 
-void bulk_paste_clipboard_items(AppState *state) {
-    if (!state || !state->clipboard_paths || !state->current_path) return;
+static void start_paste_paths_job(AppState *state, GList *paths, gboolean is_cut)
+{
+    if (!state || !paths || !state->current_path) { g_list_free_full(paths, g_free); return; }
     PasteTaskData *p = g_new0(PasteTaskData, 1);
     p->state = state; p->dest_dir = g_strdup(state->current_path);
-    p->src_paths = duplicate_string_list(state->clipboard_paths); p->is_cut = state->clipboard_is_cut;
-    if (state->clipboard_is_cut) {
-        g_list_free_full(state->clipboard_paths, g_free);
-        state->clipboard_paths = NULL; state->clipboard_is_cut = FALSE;
-    }
+    p->src_paths = paths; p->is_cut = is_cut;
     g_clear_object(&state->op_cancellable);
     state->op_cancellable = g_cancellable_new();
-    show_file_op_progress(state, p->is_cut ? "Moving items..." : "Copying items...", 0.0, FALSE);
+    show_file_op_progress(state, is_cut ? "Moving items..." : "Copying items...", 0.0, FALSE);
     GTask *t = g_task_new(NULL, state->op_cancellable, on_paste_done, p);
     g_task_set_task_data(t, p, NULL);
     g_task_run_in_thread(t, paste_thread_fn);
     g_object_unref(t);
+}
+
+static void on_ext_clipboard_files_read(GObject *src, GAsyncResult *res, gpointer user_data)
+{
+    AppState *state = (AppState *)user_data;
+    const GValue *val = gdk_clipboard_read_value_finish(GDK_CLIPBOARD(src), res, NULL);
+    if (!val || !G_VALUE_HOLDS(val, GDK_TYPE_FILE_LIST)) return;
+    GSList *list = g_value_get_boxed(val);
+    GList *paths = NULL;
+    for (GSList *l = list; l; l = l->next) {
+        char *p = g_file_get_path(G_FILE(l->data));
+        if (p) paths = g_list_prepend(paths, p);
+    }
+    paths = g_list_reverse(paths);
+    if (paths) start_paste_paths_job(state, paths, FALSE);
+}
+
+void bulk_paste_clipboard_items(AppState *state)
+{
+    if (!state || !state->current_path) return;
+    gboolean is_cut = FALSE;
+    GList *paths = resolve_clipboard_paths(state, &is_cut);
+    if (paths) {
+        if (is_cut) {
+            g_list_free_full(state->clipboard_paths, g_free); state->clipboard_paths = NULL; state->clipboard_is_cut = FALSE;
+            g_list_free_full(g_shared_clip_paths, g_free); g_shared_clip_paths = NULL; g_shared_clip_is_cut = FALSE;
+        }
+        start_paste_paths_job(state, paths, is_cut);
+        return;
+    }
+    GdkClipboard *cb = gdk_display_get_clipboard(gdk_display_get_default());
+    if (cb) gdk_clipboard_read_value_async(cb, GDK_TYPE_FILE_LIST, G_PRIORITY_DEFAULT, NULL, on_ext_clipboard_files_read, state);
 }
 
 /* --- Drag-and-Drop Destination Handler --- */
@@ -871,151 +955,487 @@ void empty_trash_completely(AppState *state)
     g_task_run_in_thread(task, empty_trash_thread_func);
     g_object_unref(task);
 }
-/* --- Archive Compression & Extraction (.zip / .tar.gz) --- */
-static void on_archive_subprocess_done(GObject *source_object, GAsyncResult *res, gpointer user_data)
+/* --- Archive Compression, Extraction (.zip/.tar.gz/.7z/.rar) & Preview --- */
+gboolean is_supported_archive_name(const char *name)
 {
-    GtkWidget *window = GTK_WIDGET(user_data);
-    GSubprocess *proc = G_SUBPROCESS(source_object);
-    GError *err = NULL;
-    if (!g_subprocess_wait_check_finish(proc, res, &err))
-    {
-        if (err)
-        {
-            g_warning("Archive operation failed: %s", err->message);
-            g_error_free(err);
-        }
+    if (!name) return FALSE;
+    char *low = g_ascii_strdown(name, -1);
+    const char *exts[] = {
+        ".zip", ".7z", ".tar.gz", ".tgz", ".tar.xz", ".txz",
+        ".tar.zst", ".tzst", ".tar.bz2", ".tbz2", ".tar", ".rar", NULL
+    };
+    gboolean match = FALSE;
+    for (int i = 0; exts[i] != NULL; i++) {
+        if (g_str_has_suffix(low, exts[i])) { match = TRUE; break; }
     }
-    if (GTK_IS_WINDOW(window) && gtk_widget_get_root(window) != NULL)
-    {
-        AppState *state = (AppState *)g_object_get_data(G_OBJECT(window), "app-state");
-        if (state) {
-            hide_file_op_progress(state);
-            if (state->current_path && GTK_IS_WIDGET(state->flowbox))
-                populate_directory(state, state->current_path);
-        }
-    }
-    g_object_unref(window);
+    g_free(low);
+    return match;
 }
-void bulk_compress_selected_items(AppState *state, gboolean use_tar_gz)
+
+static gboolean is_tar_like(const char *low)
 {
-    if (!state || !state->current_path || !state->window)
-        return;
-    GList *paths = get_selected_paths(state);
-    if (!paths)
-        return;
-    char *first_base = g_path_get_basename((const char *)paths->data);
-    char *archive_name = g_strdup_printf("%s%s",
-                                         g_list_length(paths) > 1 ? "Archive" : first_base,
-                                         use_tar_gz ? ".tar.gz" : ".zip");
-    char *unique_archive = build_unique_destination_path(state->current_path, archive_name);
-    char *final_archive_base = g_path_get_basename(unique_archive);
+    return g_str_has_suffix(low, ".tar.gz") || g_str_has_suffix(low, ".tgz") ||
+           g_str_has_suffix(low, ".tar.xz") || g_str_has_suffix(low, ".txz") ||
+           g_str_has_suffix(low, ".tar.zst") || g_str_has_suffix(low, ".tzst") ||
+           g_str_has_suffix(low, ".tar.bz2") || g_str_has_suffix(low, ".tbz2") ||
+           g_str_has_suffix(low, ".tar");
+}
+
+static char *find_7z_binary(void)
+{
+    const char *cands[] = {"7z", "7zz", "7za", NULL};
+    for (int i = 0; cands[i]; i++) {
+        char *p = g_find_program_in_path(cands[i]);
+        if (p) return p;
+    }
+    return NULL;
+}
+
+typedef struct {
+    AppState *state;
+    char *cwd;
+    GList *paths;
+    gboolean is_extract;
+    gboolean use_tar_gz;
+} ArchiveJobData;
+
+static guint count_archive_entries(const char *arch_path)
+{
+    char *base = g_path_get_basename(arch_path);
+    char *low = g_ascii_strdown(base, -1);
     GPtrArray *argv = g_ptr_array_new_with_free_func(g_free);
-    if (use_tar_gz)
-    {
+
+    if (is_tar_like(low)) {
         g_ptr_array_add(argv, g_strdup("tar"));
-        g_ptr_array_add(argv, g_strdup("--warning=no-file-changed"));
-        g_ptr_array_add(argv, g_strdup("-czf"));
-        g_ptr_array_add(argv, g_strdup_printf("./%s", final_archive_base));
-        for (GList *l = paths; l != NULL; l = l->next)
-        {
-            char *item_base = g_path_get_basename((const char *)l->data);
-            g_ptr_array_add(argv, g_strdup_printf("./%s", item_base));
-            g_free(item_base);
+        g_ptr_array_add(argv, g_strdup("-tf"));
+        g_ptr_array_add(argv, g_strdup(arch_path));
+    } else if (g_str_has_suffix(low, ".zip") && g_find_program_in_path("unzip")) {
+        g_ptr_array_add(argv, g_strdup("unzip"));
+        g_ptr_array_add(argv, g_strdup("-Z1"));
+        g_ptr_array_add(argv, g_strdup(arch_path));
+    } else {
+        char *bin7z = find_7z_binary();
+        if (bin7z) {
+            g_ptr_array_add(argv, bin7z);
+            g_ptr_array_add(argv, g_strdup("l"));
+            g_ptr_array_add(argv, g_strdup("-ba"));
+            g_ptr_array_add(argv, g_strdup(arch_path));
         }
     }
-    else
-    {
-        g_ptr_array_add(argv, g_strdup("zip"));
-        g_ptr_array_add(argv, g_strdup("-r"));
-        g_ptr_array_add(argv, g_strdup_printf("./%s", final_archive_base));
-        for (GList *l = paths; l != NULL; l = l->next)
-        {
-            char *item_base = g_path_get_basename((const char *)l->data);
-            g_ptr_array_add(argv, g_strdup_printf("./%s", item_base));
-            g_free(item_base);
-        }
+    g_free(low);
+    g_free(base);
+
+    if (argv->len == 0) {
+        g_ptr_array_free(argv, TRUE);
+        return 1;
     }
     g_ptr_array_add(argv, NULL);
-    GSubprocessLauncher *launcher = g_subprocess_launcher_new(G_SUBPROCESS_FLAGS_NONE);
-    g_subprocess_launcher_unsetenv(launcher, "LD_PRELOAD");
-    g_subprocess_launcher_set_cwd(launcher, state->current_path);
-    GError *err = NULL;
-    GSubprocess *proc = g_subprocess_launcher_spawnv(launcher, (const char *const *)argv->pdata, &err);
-    if (proc)
-    {
-        show_file_op_progress(state, "Processing archive...", 0.0, TRUE);
-        g_subprocess_wait_check_async(proc, NULL, on_archive_subprocess_done, g_object_ref(state->window));
-        g_object_unref(proc);
-    }
-    else if (err)
-    {
-        g_warning("Failed to spawn archiver: %s", err->message);
-        g_error_free(err);
-    }
-    g_object_unref(launcher);
+
+    GSubprocessLauncher *l = g_subprocess_launcher_new(G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_SILENCE);
+    g_subprocess_launcher_unsetenv(l, "LD_PRELOAD");
+    GSubprocess *p = g_subprocess_launcher_spawnv(l, (const char *const *)argv->pdata, NULL);
+    g_object_unref(l);
     g_ptr_array_free(argv, TRUE);
-    g_free(final_archive_base);
-    g_free(unique_archive);
-    g_free(archive_name);
-    g_free(first_base);
-    g_list_free_full(paths, g_free);
+    if (!p) return 1;
+
+    char *out = NULL;
+    g_subprocess_communicate_utf8(p, NULL, NULL, &out, NULL, NULL);
+    g_object_unref(p);
+    guint lines = 0;
+    if (out) {
+        for (const char *c = out; *c; c++)
+            if (*c == 10) lines++;
+        g_free(out);
+    }
+    return MAX(1u, lines);
 }
-void bulk_extract_selected_archives(AppState *state)
+
+static void archive_worker_thread(GTask *task, gpointer so, gpointer td, GCancellable *can)
 {
-    if (!state || !state->current_path || !state->window)
+    (void)so;
+    ArchiveJobData *job = (ArchiveJobData *)td;
+    guint total_archives = g_list_length(job->paths);
+    guint idx = 0;
+
+    if (!job->is_extract) {
+        char *first_base = g_path_get_basename((const char *)job->paths->data);
+        char *arch_name = g_strdup_printf("%s%s", total_archives > 1 ? "Archive" : first_base,
+                                          job->use_tar_gz ? ".tar.gz" : ".zip");
+        char *uniq = build_unique_destination_path(job->cwd, arch_name);
+        char *final_base = g_path_get_basename(uniq);
+
+        GPtrArray *argv = g_ptr_array_new_with_free_func(g_free);
+        if (job->use_tar_gz) {
+            g_ptr_array_add(argv, g_strdup("tar"));
+            g_ptr_array_add(argv, g_strdup("--warning=no-file-changed"));
+            g_ptr_array_add(argv, g_strdup("-czvf"));
+            g_ptr_array_add(argv, g_strdup_printf("./%s", final_base));
+        } else {
+            g_ptr_array_add(argv, g_strdup("zip"));
+            g_ptr_array_add(argv, g_strdup("-r"));
+            g_ptr_array_add(argv, g_strdup_printf("./%s", final_base));
+        }
+        for (GList *l = job->paths; l; l = l->next) {
+            char *b = g_path_get_basename((const char *)l->data);
+            g_ptr_array_add(argv, g_strdup_printf("./%s", b));
+            g_free(b);
+        }
+        g_ptr_array_add(argv, NULL);
+
+        char *msg = g_strdup_printf("Creating %s...", final_base);
+        emit_paste_prog(job->state, msg, 0.15);
+        g_free(msg);
+
+        GSubprocessLauncher *l = g_subprocess_launcher_new(G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_MERGE);
+        g_subprocess_launcher_unsetenv(l, "LD_PRELOAD");
+        g_subprocess_launcher_set_cwd(l, job->cwd);
+        GSubprocess *p = g_subprocess_launcher_spawnv(l, (const char *const *)argv->pdata, NULL);
+        g_object_unref(l);
+        g_ptr_array_free(argv, TRUE);
+
+        if (p) {
+            GInputStream *in = g_subprocess_get_stdout_pipe(p);
+            GDataInputStream *din = g_data_input_stream_new(in);
+            guint done_lines = 0;
+            char *line;
+            while (!g_cancellable_is_cancelled(can) &&
+                   (line = g_data_input_stream_read_line(din, NULL, can, NULL)) != NULL) {
+                done_lines++;
+                double frac = MIN(0.95, 0.15 + 0.80 * (1.0 - exp(-(double)done_lines / 25.0)));
+                char *lbl = g_strdup_printf("Archiving: %s", final_base);
+                emit_paste_prog(job->state, lbl, frac);
+                g_free(lbl);
+                g_free(line);
+            }
+            if (g_cancellable_is_cancelled(can)) g_subprocess_force_exit(p);
+            g_subprocess_wait(p, NULL, NULL);
+            g_object_unref(din);
+            g_object_unref(p);
+        }
+        g_free(final_base); g_free(uniq); g_free(arch_name); g_free(first_base);
+        g_task_return_boolean(task, TRUE);
         return;
-    GList *paths = get_selected_paths(state);
-    if (!paths)
-        return;
-    for (GList *l = paths; l != NULL; l = l->next)
-    {
+    }
+
+    for (GList *l = job->paths; l; l = l->next, idx++) {
+        if (g_cancellable_is_cancelled(can)) break;
         const char *arch_path = (const char *)l->data;
         char *base = g_path_get_basename(arch_path);
+        char *low = g_ascii_strdown(base, -1);
+
+        char *prep_lbl = g_strdup_printf("Inspecting %s...", base);
+        emit_paste_prog(job->state, prep_lbl, (double)idx / (double)MAX(1u, total_archives));
+        g_free(prep_lbl);
+
+        guint total_entries = count_archive_entries(arch_path);
         GPtrArray *argv = g_ptr_array_new_with_free_func(g_free);
-        if (g_str_has_suffix(base, ".zip"))
-        {
+
+        if (is_tar_like(low)) {
+            g_ptr_array_add(argv, g_strdup("tar"));
+            g_ptr_array_add(argv, g_strdup("-xvf"));
+            g_ptr_array_add(argv, g_strdup(arch_path));
+        } else if (g_str_has_suffix(low, ".zip") && g_find_program_in_path("unzip")) {
             g_ptr_array_add(argv, g_strdup("unzip"));
             g_ptr_array_add(argv, g_strdup("-o"));
-            g_ptr_array_add(argv, g_strdup_printf("./%s", base));
+            g_ptr_array_add(argv, g_strdup(arch_path));
+        } else {
+            char *bin7z = find_7z_binary();
+            if (bin7z) {
+                g_ptr_array_add(argv, bin7z);
+                g_ptr_array_add(argv, g_strdup("x"));
+                g_ptr_array_add(argv, g_strdup("-y"));
+                g_ptr_array_add(argv, g_strdup("-bb1"));
+                g_ptr_array_add(argv, g_strdup(arch_path));
+            }
         }
-        else if (g_str_has_suffix(base, ".tar.gz") ||
-                 g_str_has_suffix(base, ".tgz") ||
-                 g_str_has_suffix(base, ".tar.xz") ||
-                 g_str_has_suffix(base, ".tar.bz2") ||
-                 g_str_has_suffix(base, ".tar"))
-        {
-            g_ptr_array_add(argv, g_strdup("tar"));
-            g_ptr_array_add(argv, g_strdup("-xf"));
-            g_ptr_array_add(argv, g_strdup_printf("./%s", base));
-        }
-        else
-        {
+        g_free(low);
+
+        if (argv->len == 0) {
             g_ptr_array_free(argv, TRUE);
             g_free(base);
             continue;
         }
         g_ptr_array_add(argv, NULL);
-        GSubprocessLauncher *launcher = g_subprocess_launcher_new(G_SUBPROCESS_FLAGS_NONE);
+
+        GSubprocessLauncher *launcher = g_subprocess_launcher_new(G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_MERGE);
         g_subprocess_launcher_unsetenv(launcher, "LD_PRELOAD");
-    g_subprocess_launcher_set_cwd(launcher, state->current_path);
-        GError *err = NULL;
-        GSubprocess *proc = g_subprocess_launcher_spawnv(launcher, (const char *const *)argv->pdata, &err);
-        if (proc)
-        {
-            show_file_op_progress(state, "Processing archive...", 0.0, TRUE);
-        g_subprocess_wait_check_async(proc, NULL, on_archive_subprocess_done, g_object_ref(state->window));
-            g_object_unref(proc);
-        }
-        else if (err)
-        {
-            g_warning("Failed to extract archive: %s", err->message);
-            g_error_free(err);
-        }
+        g_subprocess_launcher_set_cwd(launcher, job->cwd);
+        GSubprocess *proc = g_subprocess_launcher_spawnv(launcher, (const char *const *)argv->pdata, NULL);
         g_object_unref(launcher);
         g_ptr_array_free(argv, TRUE);
+
+        if (proc) {
+            GInputStream *in = g_subprocess_get_stdout_pipe(proc);
+            GDataInputStream *din = g_data_input_stream_new(in);
+            guint done_lines = 0;
+            char *line;
+            while (!g_cancellable_is_cancelled(can) &&
+                   (line = g_data_input_stream_read_line(din, NULL, can, NULL)) != NULL) {
+                done_lines++;
+                double sub = CLAMP((double)done_lines / (double)total_entries, 0.0, 0.99);
+                double all = ((double)idx + sub) / (double)MAX(1u, total_archives);
+                char *lbl = g_strdup_printf("Extracting %s", base);
+                emit_paste_prog(job->state, lbl, all);
+                g_free(lbl);
+                g_free(line);
+            }
+            if (g_cancellable_is_cancelled(can)) g_subprocess_force_exit(proc);
+            g_subprocess_wait(proc, NULL, NULL);
+            g_object_unref(din);
+            g_object_unref(proc);
+        }
         g_free(base);
     }
-    g_list_free_full(paths, g_free);
+    g_task_return_boolean(task, TRUE);
+}
+
+static void on_archive_job_done(GObject *so, GAsyncResult *res, gpointer ud)
+{
+    (void)so; (void)res;
+    ArchiveJobData *job = (ArchiveJobData *)ud;
+    if (job->state) {
+        hide_file_op_progress(job->state);
+        g_clear_object(&job->state->op_cancellable);
+        if (job->state->current_path && GTK_IS_WIDGET(job->state->flowbox))
+            populate_directory(job->state, job->state->current_path);
+    }
+    g_list_free_full(job->paths, g_free);
+    g_free(job->cwd);
+    g_free(job);
+}
+
+
+static void start_archive_job(AppState *state, GList *paths, gboolean is_extract, gboolean use_tar_gz)
+{
+if (!state || !paths || !state->current_path) {
+g_list_free_full(paths, g_free);
+return;
+}
+ArchiveJobData *job = g_new0(ArchiveJobData, 1);
+job->state = state;
+job->cwd = g_strdup(state->current_path);
+job->paths = paths;
+job->is_extract = is_extract;
+job->use_tar_gz = use_tar_gz;
+g_clear_object(&state->op_cancellable);
+state->op_cancellable = g_cancellable_new();
+show_file_op_progress(state, is_extract ? "Extracting..." : "Archiving...", 0.0, FALSE);
+GTask *t = g_task_new(NULL, state->op_cancellable, on_archive_job_done, job);
+g_task_set_task_data(t, job, NULL);
+g_task_run_in_thread(t, archive_worker_thread);
+g_object_unref(t);
+}
+void bulk_compress_selected_items(AppState *state, gboolean use_tar_gz)
+{
+GList *paths = get_selected_paths(state);
+if (paths) start_archive_job(state, paths, FALSE, use_tar_gz);
+}
+void bulk_extract_selected_archives(AppState *state)
+{
+GList *paths = get_selected_paths(state);
+if (paths) start_archive_job(state, paths, TRUE, FALSE);
+}
+/* --- Archive Contents Preview Modal on Left-Click --- */
+typedef struct {
+AppState *state;
+char *archive_path;
+GtkWidget *dialog;
+} ArchivePreviewCtx;
+static void free_archive_preview_ctx(gpointer p)
+{
+ArchivePreviewCtx *c = (ArchivePreviewCtx *)p;
+if (!c) return;
+g_free(c->archive_path);
+g_free(c);
+}
+static void on_arch_preview_extract_clicked(GtkButton *btn, gpointer user_data)
+{
+(void)btn;
+ArchivePreviewCtx *c = (ArchivePreviewCtx *)user_data;
+AppState *st = c->state;
+GList *list = g_list_append(NULL, g_strdup(c->archive_path));
+gtk_window_destroy(GTK_WINDOW(c->dialog));
+start_archive_job(st, list, TRUE, FALSE);
+}
+static void on_arch_preview_close_clicked(GtkButton *btn, gpointer user_data)
+{
+(void)btn;
+GtkWidget *dlg = GTK_WIDGET(user_data);
+if (dlg && GTK_IS_WINDOW(dlg))
+gtk_window_destroy(GTK_WINDOW(dlg));
+}
+static gboolean on_arch_preview_key_pressed(GtkEventControllerKey *ctrl, guint keyval,
+guint keycode, GdkModifierType mods, gpointer user_data)
+{
+(void)ctrl; (void)keycode; (void)mods;
+if (keyval == GDK_KEY_Escape) {
+GtkWidget *dlg = GTK_WIDGET(user_data);
+if (dlg && GTK_IS_WINDOW(dlg))
+gtk_window_destroy(GTK_WINDOW(dlg));
+return TRUE;
+}
+return FALSE;
+}
+static GPtrArray *read_archive_entry_names(const char *arch_path)
+{
+GPtrArray *entries = g_ptr_array_new_with_free_func(g_free);
+char *base = g_path_get_basename(arch_path);
+char *low = g_ascii_strdown(base, -1);
+gboolean is_7z_fmt = FALSE;
+GPtrArray *argv = g_ptr_array_new_with_free_func(g_free);
+if (is_tar_like(low)) {
+g_ptr_array_add(argv, g_strdup("tar"));
+g_ptr_array_add(argv, g_strdup("-tf"));
+g_ptr_array_add(argv, g_strdup(arch_path));
+} else if (g_str_has_suffix(low, ".zip") && g_find_program_in_path("unzip")) {
+g_ptr_array_add(argv, g_strdup("unzip"));
+g_ptr_array_add(argv, g_strdup("-Z1"));
+g_ptr_array_add(argv, g_strdup(arch_path));
+} else {
+char *bin7z = find_7z_binary();
+if (bin7z) {
+is_7z_fmt = TRUE;
+g_ptr_array_add(argv, bin7z);
+g_ptr_array_add(argv, g_strdup("l"));
+g_ptr_array_add(argv, g_strdup("-ba"));
+g_ptr_array_add(argv, g_strdup(arch_path));
+}
+}
+g_free(low);
+g_free(base);
+if (argv->len == 0) {
+g_ptr_array_free(argv, TRUE);
+return entries;
+}
+g_ptr_array_add(argv, NULL);
+GSubprocessLauncher *l = g_subprocess_launcher_new(G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_SILENCE);
+g_subprocess_launcher_unsetenv(l, "LD_PRELOAD");
+GSubprocess *p = g_subprocess_launcher_spawnv(l, (const char *const *)argv->pdata, NULL);
+g_object_unref(l);
+g_ptr_array_free(argv, TRUE);
+if (!p) return entries;
+char *out = NULL;
+g_subprocess_communicate_utf8(p, NULL, NULL, &out, NULL, NULL);
+g_object_unref(p);
+if (out) {
+char **lines = g_strsplit(out, "\n", -1);
+for (int i = 0; lines[i] != NULL; i++) {
+char *ln = lines[i];
+size_t len = strlen(ln);
+if (len > 0 && ln[len - 1] == '\r') ln[--len] = '\0';
+if (len == 0) continue;
+if (is_7z_fmt) {
+if (len > 53) {
+const char *name_part = ln + 53;
+while (*name_part == ' ') name_part++;
+if (*name_part != '\0')
+g_ptr_array_add(entries, g_strdup(name_part));
+}
+} else {
+g_ptr_array_add(entries, g_strdup(ln));
+}
+}
+g_strfreev(lines);
+g_free(out);
+}
+return entries;
+}
+void show_archive_preview_dialog(AppState *state, const char *archive_path)
+{
+if (!state || !archive_path || !state->window) return;
+GPtrArray *entries = read_archive_entry_names(archive_path);
+char *base = g_path_get_basename(archive_path);
+GtkWidget *win = gtk_window_new();
+gtk_window_set_title(GTK_WINDOW(win), "Archive Preview");
+gtk_window_set_transient_for(GTK_WINDOW(win), GTK_WINDOW(state->window));
+gtk_window_set_modal(GTK_WINDOW(win), FALSE);
+gtk_window_set_decorated(GTK_WINDOW(win), FALSE);
+gtk_window_set_default_size(GTK_WINDOW(win), 500, 440);
+gtk_widget_add_css_class(win, "settings-modal-window");
+GtkEventController *kc = gtk_event_controller_key_new();
+g_signal_connect(kc, "key-pressed", G_CALLBACK(on_arch_preview_key_pressed), win);
+gtk_widget_add_controller(win, kc);
+GtkWidget *overlay = gtk_overlay_new();
+GtkWidget *bg = gtk_drawing_area_new();
+gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(bg), on_draw_modal_squircle, NULL, NULL);
+blurred_theme_register_canvas(bg);
+gtk_overlay_set_child(GTK_OVERLAY(overlay), bg);
+GtkWidget *vbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
+gtk_widget_add_css_class(vbox, "squircle-modal-inner");
+GtkWidget *handle = gtk_window_handle_new();
+GtkWidget *hdr = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+gtk_widget_add_css_class(hdr, "settings-modal-header");
+GtkWidget *ico = gtk_image_new_from_icon_name("package-x-generic");
+gtk_image_set_pixel_size(GTK_IMAGE(ico), 18);
+gtk_widget_add_css_class(ico, "settings-header-icon");
+char *title_txt = g_strdup_printf("%s  (%u item%s)", base, entries->len, entries->len == 1 ? "" : "s");
+GtkWidget *title = gtk_label_new(title_txt);
+g_free(title_txt);
+gtk_widget_add_css_class(title, "settings-modal-title");
+gtk_widget_set_hexpand(title, TRUE);
+gtk_widget_set_halign(title, GTK_ALIGN_START);
+gtk_label_set_ellipsize(GTK_LABEL(title), PANGO_ELLIPSIZE_MIDDLE);
+GtkWidget *close_btn = gtk_button_new_from_icon_name("window-close-symbolic");
+gtk_widget_add_css_class(close_btn, "win-ctrl-btn");
+gtk_widget_add_css_class(close_btn, "modal-close-btn");
+gtk_widget_set_size_request(close_btn, 28, 28);
+g_signal_connect(close_btn, "clicked", G_CALLBACK(on_arch_preview_close_clicked), win);
+gtk_box_append(GTK_BOX(hdr), ico);
+gtk_box_append(GTK_BOX(hdr), title);
+gtk_box_append(GTK_BOX(hdr), close_btn);
+gtk_window_handle_set_child(GTK_WINDOW_HANDLE(handle), hdr);
+gtk_box_append(GTK_BOX(vbox), handle);
+GtkWidget *sw = gtk_scrolled_window_new();
+gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(sw), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+gtk_widget_set_vexpand(sw, TRUE);
+GtkWidget *list_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 5);
+if (entries->len == 0) {
+GtkWidget *empty = gtk_label_new("Empty or unreadable archive");
+gtk_widget_add_css_class(empty, "settings-row-sub");
+gtk_box_append(GTK_BOX(list_box), empty);
+} else {
+guint max_show = MIN(entries->len, 400u);
+for (guint i = 0; i < max_show; i++) {
+const char *ename = (const char *)g_ptr_array_index(entries, i);
+gboolean is_folder = g_str_has_suffix(ename, "/");
+GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+gtk_widget_add_css_class(row, "settings-row");
+GtkWidget *eico = gtk_image_new_from_icon_name(is_folder ? "folder" : "text-x-generic");
+gtk_image_set_pixel_size(GTK_IMAGE(eico), 18);
+GtkWidget *elbl = gtk_label_new(ename);
+gtk_widget_add_css_class(elbl, "settings-row-title");
+gtk_widget_set_hexpand(elbl, TRUE);
+gtk_widget_set_halign(elbl, GTK_ALIGN_START);
+gtk_label_set_ellipsize(GTK_LABEL(elbl), PANGO_ELLIPSIZE_MIDDLE);
+gtk_box_append(GTK_BOX(row), eico);
+gtk_box_append(GTK_BOX(row), elbl);
+gtk_box_append(GTK_BOX(list_box), row);
+}
+}
+gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(sw), list_box);
+gtk_box_append(GTK_BOX(vbox), sw);
+GtkWidget *footer = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+gtk_widget_set_halign(footer, GTK_ALIGN_END);
+gtk_widget_set_margin_top(footer, 4);
+GtkWidget *btn_cancel = gtk_button_new_with_label("Close");
+gtk_widget_add_css_class(btn_cancel, "modal-secondary-btn");
+g_signal_connect(btn_cancel, "clicked", G_CALLBACK(on_arch_preview_close_clicked), win);
+GtkWidget *btn_extract = gtk_button_new_with_label("Extract Here");
+gtk_widget_add_css_class(btn_extract, "modal-primary-btn");
+ArchivePreviewCtx *ctx = g_new0(ArchivePreviewCtx, 1);
+ctx->state = state;
+ctx->archive_path = g_strdup(archive_path);
+ctx->dialog = win;
+g_object_set_data_full(G_OBJECT(win), "arch-preview-ctx", ctx, free_archive_preview_ctx);
+g_signal_connect(btn_extract, "clicked", G_CALLBACK(on_arch_preview_extract_clicked), ctx);
+gtk_box_append(GTK_BOX(footer), btn_cancel);
+gtk_box_append(GTK_BOX(footer), btn_extract);
+gtk_box_append(GTK_BOX(vbox), footer);
+gtk_overlay_add_overlay(GTK_OVERLAY(overlay), vbox);
+gtk_window_set_child(GTK_WINDOW(win), overlay);
+g_ptr_array_free(entries, TRUE);
+g_free(base);
+gtk_window_present(GTK_WINDOW(win));
 }
 /* --- Open Directory in Terminal --- */
 void open_directory_in_terminal(const char *dir_path)

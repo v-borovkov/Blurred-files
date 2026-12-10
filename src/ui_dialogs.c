@@ -3,7 +3,6 @@
 #include <string.h>
 #include <glib/gstdio.h>
 
-static void on_draw_modal_squircle(GtkDrawingArea *area, cairo_t *cr, int width, int height, gpointer data);
 
 /* --- Persistent Application Settings (~/.config/blurred_files/settings.ini) --- */
 static char *get_settings_file_path(void)
@@ -684,7 +683,7 @@ static void build_modal_squircle_path(cairo_t *cr, double x, double y, double w,
     draw_squircle_corner_arc(cr, x + r, y + r, r, r, G_PI, 1.5 * G_PI, n);
     cairo_close_path(cr);
 }
-static void on_draw_modal_squircle(GtkDrawingArea *area, cairo_t *cr, int width, int height, gpointer data)
+void on_draw_modal_squircle(GtkDrawingArea *area, cairo_t *cr, int width, int height, gpointer data)
 {
     (void)area;
     (void)data;
