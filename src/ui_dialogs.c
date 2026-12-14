@@ -1269,9 +1269,17 @@ static GtkWidget *add_settings_switch_row(GtkWidget *parent,
     gtk_box_append(GTK_BOX(parent), row);
     return sw;
 }
+static GtkWidget *active_settings_dialog = NULL;
+
 void show_settings_dialog(AppState *state)
 {
+    if (active_settings_dialog && GTK_IS_WINDOW(active_settings_dialog)) {
+        gtk_window_present(GTK_WINDOW(active_settings_dialog));
+        return;
+    }
     GtkWidget *dialog = gtk_window_new();
+    active_settings_dialog = dialog;
+    g_object_add_weak_pointer(G_OBJECT(dialog), (gpointer *)&active_settings_dialog);
     gtk_window_set_title(GTK_WINDOW(dialog), "Preferences");
     gtk_window_set_transient_for(GTK_WINDOW(dialog), GTK_WINDOW(state->window));
     gtk_window_set_modal(GTK_WINDOW(dialog), FALSE);

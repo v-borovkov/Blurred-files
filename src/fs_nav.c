@@ -414,6 +414,48 @@ void populate_directory(AppState *state, const char *path) {
         return;
     }
 
+    if (state->is_recent_view) {
+        GtkRecentManager *rm = gtk_recent_manager_get_default();
+        GList *items = rm ? gtk_recent_manager_get_items(rm) : NULL;
+        const char *raw_q = state->search_entry ? gtk_editable_get_text(GTK_EDITABLE(state->search_entry)) : NULL;
+        char *qlc = (raw_q && *raw_q != '\0') ? g_utf8_strdown(raw_q, -1) : NULL;
+
+        for (GList *l = items; l != NULL; l = l->next) {
+            GtkRecentInfo *ri = (GtkRecentInfo *)l->data;
+            if (!gtk_recent_info_is_local(ri)) continue;
+            const char *uri = gtk_recent_info_get_uri(ri);
+            char *fpath = uri ? g_filename_from_uri(uri, NULL, NULL) : NULL;
+            if (!fpath || !g_file_test(fpath, G_FILE_TEST_EXISTS)) { g_free(fpath); continue; }
+            char *bname = g_path_get_basename(fpath);
+            if (!state->show_hidden && bname[0] == '.') { g_free(bname); g_free(fpath); continue; }
+            if (qlc) {
+                char *nlc = g_utf8_strdown(bname, -1);
+                gboolean ok = (strstr(nlc, qlc) != NULL);
+                g_free(nlc);
+                if (!ok) { g_free(bname); g_free(fpath); continue; }
+            }
+            GFile *rf = g_file_new_for_path(fpath);
+            GFileInfo *rinfo = g_file_query_info(
+                rf,
+                "standard::name,standard::display-name,standard::type,standard::icon,standard::content-type,standard::size,standard::is-hidden,time::modified",
+                G_FILE_QUERY_INFO_NONE, NULL, NULL);
+            if (rinfo) {
+                char *pdir = g_path_get_dirname(fpath);
+                GtkWidget *item = create_real_file_item(state, rinfo, pdir);
+                gtk_flow_box_append(GTK_FLOW_BOX(state->flowbox), item);
+                g_free(pdir);
+                g_object_unref(rinfo);
+            }
+            g_object_unref(rf);
+            g_free(bname);
+            g_free(fpath);
+        }
+        g_free(qlc);
+        g_list_free_full(items, (GDestroyNotify)gtk_recent_info_unref);
+        update_status_bar(state);
+        return;
+    }
+
     GFile *dir = g_file_new_for_path(path);
     GError *error = NULL;
 
@@ -547,10 +589,34 @@ static void setup_directory_monitor(AppState *state, const char *path)
     g_object_unref(dir);
 }
 /* --- Navigation & History --- */
+void navigate_to_recent(AppState *state)
+{
+    if (!state) return;
+    if (!state->is_recent_view && state->current_path) {
+        state->back_stack = g_list_prepend(state->back_stack, g_strdup(state->current_path));
+        g_list_free_full(state->forward_stack, g_free);
+        state->forward_stack = NULL;
+    }
+    state->is_recent_view = TRUE;
+    if (state->dir_monitor) {
+        g_file_monitor_cancel(state->dir_monitor);
+        g_clear_object(&state->dir_monitor);
+    }
+    update_sidebar_active_highlight(state);
+    if (state->breadcrumb_box) {
+        GtkWidget *c;
+        while ((c = gtk_widget_get_first_child(state->breadcrumb_box)) != NULL)
+            gtk_box_remove(GTK_BOX(state->breadcrumb_box), c);
+        add_breadcrumb_pill(state, "Recent Files", "__RECENT__", TRUE);
+    }
+    populate_directory(state, state->current_path ? state->current_path : g_get_home_dir());
+}
+
 void navigate_to_path(AppState *state, const char *path, gboolean record_history)
 {
     if (!path || !g_file_test(path, G_FILE_TEST_IS_DIR))
         return;
+    state->is_recent_view = FALSE;
     if (record_history && state->current_path != NULL && g_strcmp0(state->current_path, path) != 0)
     {
         state->back_stack = g_list_prepend(state->back_stack, g_strdup(state->current_path));

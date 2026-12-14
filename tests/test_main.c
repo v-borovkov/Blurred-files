@@ -1026,6 +1026,72 @@ static void test_portal_open_and_confirm(TestFixture *fix, gconstpointer user_da
     g_free(sample);
 }
 
+
+static void test_archive_extensions_and_preview_api(TestFixture *fix, gconstpointer user_data)
+{
+    (void)fix; (void)user_data;
+    g_assert_true(is_supported_archive_name("bundle.zip"));
+    g_assert_true(is_supported_archive_name("backup.7z"));
+    g_assert_true(is_supported_archive_name("source.tar.gz"));
+    g_assert_true(is_supported_archive_name("archive.TAR.ZST"));
+    g_assert_true(is_supported_archive_name("media.rar"));
+    g_assert_false(is_supported_archive_name("document.pdf"));
+    g_assert_false(is_supported_archive_name(NULL));
+}
+
+static void test_determinate_progress_and_cross_window_clip(TestFixture *fix, gconstpointer user_data)
+{
+    (void)user_data;
+    AppState *s1 = fix->state;
+    if (!s1->progress_box) {
+        s1->progress_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+        s1->progress_bar = gtk_progress_bar_new();
+        gtk_progress_bar_set_show_text(GTK_PROGRESS_BAR(s1->progress_bar), TRUE);
+        s1->progress_label = gtk_label_new("");
+        gtk_box_append(GTK_BOX(s1->progress_box), s1->progress_label);
+        gtk_box_append(GTK_BOX(s1->progress_box), s1->progress_bar);
+        g_object_ref_sink(s1->progress_box);
+    }
+    guint gen_before = s1->op_generation;
+    show_file_op_progress(s1, "Copying...", 0.42, FALSE);
+    g_assert_true(gtk_widget_get_visible(s1->progress_box));
+    g_assert_cmpstr(gtk_progress_bar_get_text(GTK_PROGRESS_BAR(s1->progress_bar)), ==, "42%");
+    hide_file_op_progress(s1);
+    g_assert_false(gtk_widget_get_visible(s1->progress_box));
+    g_assert_cmpuint(s1->op_generation, >, gen_before);
+
+    /* Cross-window clipboard visibility */
+    char *tmp = g_dir_make_tmp("blurred-clip-XXXXXX", NULL);
+    char *f1 = g_build_filename(tmp, "clip_test.txt", NULL);
+    g_file_set_contents(f1, "hello", -1, NULL);
+    s1->flowbox = gtk_flow_box_new();
+    g_object_ref_sink(s1->flowbox);
+    populate_directory(s1, tmp);
+    select_all_items(s1);
+    bulk_copy_selected_items(s1, FALSE);
+
+    AppState s2 = {0};
+    g_assert_cmpuint(clipboard_available_file_count(&s2), >=, 1);
+    g_unlink(f1);
+    g_rmdir(tmp);
+    g_free(f1);
+    g_free(tmp);
+}
+
+static void test_recent_files_navigation(TestFixture *fix, gconstpointer user_data)
+{
+    (void)user_data;
+    AppState *st = fix->state;
+    char *tmp = g_dir_make_tmp("blurred-recent-XXXXXX", NULL);
+    g_assert_false(st->is_recent_view);
+    navigate_to_recent(st);
+    g_assert_true(st->is_recent_view);
+    navigate_to_path(st, tmp, TRUE);
+    g_assert_false(st->is_recent_view);
+    g_rmdir(tmp);
+    g_free(tmp);
+}
+
 int main(int argc, char **argv)
 {
     g_mkdir_with_parents(g_get_user_cache_dir(), 0755);
@@ -1077,6 +1143,9 @@ int main(int argc, char **argv)
     g_test_add("/ui/portal_chooser_smoke", TestFixture, NULL, fixture_setup, test_portal_chooser_smoke, fixture_teardown);
     g_test_add("/ui/portal_open_and_confirm", TestFixture, NULL, fixture_setup, test_portal_open_and_confirm, fixture_teardown);
     g_test_add_func("/ui/cairo_squircle_render", test_cairo_squircle_render);
+    g_test_add("/fs/archive_extensions_and_preview", TestFixture, NULL, fixture_setup, test_archive_extensions_and_preview_api, fixture_teardown);
+    g_test_add("/ui/determinate_progress_and_cross_clip", TestFixture, NULL, fixture_setup, test_determinate_progress_and_cross_window_clip, fixture_teardown);
+    g_test_add("/nav/recent_files_view", TestFixture, NULL, fixture_setup, test_recent_files_navigation, fixture_teardown);
     int res = g_test_run();
     remove_dir_recursive(base_tmp);
     g_free(cfg_root);

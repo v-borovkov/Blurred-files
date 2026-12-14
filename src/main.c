@@ -57,7 +57,7 @@ int main(int argc, char **argv)
         return status;
     }
 
-    GtkApplication *app = gtk_application_new("com.github.blurredfiles", G_APPLICATION_HANDLES_OPEN);
+    GtkApplication *app = gtk_application_new(NULL, G_APPLICATION_HANDLES_OPEN | G_APPLICATION_NON_UNIQUE);
     g_signal_connect(app, "activate", G_CALLBACK(activate_app), NULL);
     g_signal_connect(app, "open", G_CALLBACK(on_open), NULL);
 

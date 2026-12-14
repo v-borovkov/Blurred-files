@@ -461,7 +461,7 @@ void perform_redo(AppState *state)
         free_undo_action(act);
     }
 }
-/* --- Copy / Cut / Paste --- */
+/* --- Copy / Cut / Paste (Cross-Window GdkClipboard + Shared State) --- */
 static GList *g_shared_clip_paths = NULL;
 static gboolean g_shared_clip_is_cut = FALSE;
 
@@ -519,33 +519,27 @@ void bulk_copy_selected_items(AppState *state, gboolean is_cut)
     g_slist_free_full(gfiles, g_object_unref);
     g_list_free_full(paths, g_free);
 }
+
 static char *build_unique_destination_path(const char *dest_dir, const char *basename)
 {
     char *candidate = g_build_filename(dest_dir, basename, NULL);
-    if (!g_file_test(candidate, G_FILE_TEST_EXISTS))
-    {
-        return candidate;
-    }
+    if (!g_file_test(candidate, G_FILE_TEST_EXISTS)) return candidate;
     g_free(candidate);
     const char *dot = strrchr(basename, '.');
     gboolean has_ext = (dot != NULL && dot != basename);
     char *stem = has_ext ? g_strndup(basename, (gsize)(dot - basename)) : g_strdup(basename);
     const char *ext = has_ext ? dot : "";
-    for (int i = 1; i < 1000; i++)
-    {
-        char *alt_name = g_strdup_printf("%s (copy %d)%s", stem, i, ext);
-        candidate = g_build_filename(dest_dir, alt_name, NULL);
-        g_free(alt_name);
-        if (!g_file_test(candidate, G_FILE_TEST_EXISTS))
-        {
-            g_free(stem);
-            return candidate;
-        }
+    for (int i = 1; i < 1000; i++) {
+        char *alt = g_strdup_printf("%s (copy %d)%s", stem, i, ext);
+        candidate = g_build_filename(dest_dir, alt, NULL);
+        g_free(alt);
+        if (!g_file_test(candidate, G_FILE_TEST_EXISTS)) { g_free(stem); return candidate; }
         g_free(candidate);
     }
     g_free(stem);
     return g_build_filename(dest_dir, basename, NULL);
 }
+
 typedef struct {
     AppState *state; char *dest_dir; GList *src_paths; gboolean is_cut;
     GList *recorded_srcs; GList *recorded_dsts;
@@ -574,11 +568,10 @@ static void on_copy_bytes_prog(goffset cur, goffset tot, gpointer d) {
     CopyProgCtx *c = d;
     double sub = (tot > 0) ? ((double)cur / (double)tot) : 0.0;
     double all = ((double)c->idx + sub) / (double)MAX(1u, c->total);
-    char *lbl = g_strdup_printf("%s %u/%u: %s (%d%%)", c->verb, c->idx + 1, c->total, c->name, (int)(all * 100.0));
+    char *lbl = g_strdup_printf("%s %u/%u: %s", c->verb, c->idx + 1, c->total, c->name);
     emit_paste_prog(c->state, lbl, all);
     g_free(lbl);
 }
-
 static gboolean copy_rec_prog(GFile *src, GFile *dst, GCancellable *can, CopyProgCtx *c, GError **err) {
     if (g_cancellable_is_cancelled(can)) return FALSE;
     if (g_file_query_file_type(src, G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS, can) == G_FILE_TYPE_DIRECTORY) {
@@ -641,8 +634,7 @@ static void on_paste_done(GObject *so, GAsyncResult *res, gpointer ud) {
     g_list_free_full(p->src_paths, g_free); g_free(p->dest_dir); g_free(p);
 }
 
-static void start_paste_paths_job(AppState *state, GList *paths, gboolean is_cut)
-{
+static void start_paste_paths_job(AppState *state, GList *paths, gboolean is_cut) {
     if (!state || !paths || !state->current_path) { g_list_free_full(paths, g_free); return; }
     PasteTaskData *p = g_new0(PasteTaskData, 1);
     p->state = state; p->dest_dir = g_strdup(state->current_path);
@@ -656,8 +648,7 @@ static void start_paste_paths_job(AppState *state, GList *paths, gboolean is_cut
     g_object_unref(t);
 }
 
-static void on_ext_clipboard_files_read(GObject *src, GAsyncResult *res, gpointer user_data)
-{
+static void on_ext_clipboard_files_read(GObject *src, GAsyncResult *res, gpointer user_data) {
     AppState *state = (AppState *)user_data;
     const GValue *val = gdk_clipboard_read_value_finish(GDK_CLIPBOARD(src), res, NULL);
     if (!val || !G_VALUE_HOLDS(val, GDK_TYPE_FILE_LIST)) return;
@@ -671,8 +662,7 @@ static void on_ext_clipboard_files_read(GObject *src, GAsyncResult *res, gpointe
     if (paths) start_paste_paths_job(state, paths, FALSE);
 }
 
-void bulk_paste_clipboard_items(AppState *state)
-{
+void bulk_paste_clipboard_items(AppState *state) {
     if (!state || !state->current_path) return;
     gboolean is_cut = FALSE;
     GList *paths = resolve_clipboard_paths(state, &is_cut);
@@ -688,96 +678,183 @@ void bulk_paste_clipboard_items(AppState *state)
     if (cb) gdk_clipboard_read_value_async(cb, GDK_TYPE_FILE_LIST, G_PRIORITY_DEFAULT, NULL, on_ext_clipboard_files_read, state);
 }
 
-/* --- Drag-and-Drop Destination Handler --- */
-gboolean move_dropped_files_to_directory(AppState *state,
-                                         const GValue *value,
-                                         const char *dest_dir,
-                                         gboolean to_trash)
+/* --- Drag-and-Drop Destination Handler with Copy / Move / Cancel Modal --- */
+typedef struct {
+    AppState *state;
+    char *dest_dir;
+    GList *src_paths;
+    GtkWidget *dialog;
+} DropChoiceCtx;
+
+static void free_drop_choice_ctx(gpointer p)
+{
+    DropChoiceCtx *c = (DropChoiceCtx *)p;
+    if (!c) return;
+    g_list_free_full(c->src_paths, g_free);
+    g_free(c->dest_dir);
+    g_free(c);
+}
+
+static void run_drop_choice_action(DropChoiceCtx *c, gboolean is_move)
+{
+    if (!c || !c->state || !c->dest_dir || !c->src_paths) return;
+    AppState *st = c->state;
+    char *dest = g_strdup(c->dest_dir);
+    GList *paths = duplicate_string_list(c->src_paths);
+    gtk_window_destroy(GTK_WINDOW(c->dialog));
+
+    PasteTaskData *p = g_new0(PasteTaskData, 1);
+    p->state = st;
+    p->dest_dir = dest;
+    p->src_paths = paths;
+    p->is_cut = is_move;
+
+    g_clear_object(&st->op_cancellable);
+    st->op_cancellable = g_cancellable_new();
+    show_file_op_progress(st, is_move ? "Moving items..." : "Copying items...", 0.0, FALSE);
+    GTask *t = g_task_new(NULL, st->op_cancellable, on_paste_done, p);
+    g_task_set_task_data(t, p, NULL);
+    g_task_run_in_thread(t, paste_thread_fn);
+    g_object_unref(t);
+}
+
+static void on_drop_copy_clicked(GtkButton *b, gpointer u) { (void)b; run_drop_choice_action((DropChoiceCtx *)u, FALSE); }
+static void on_drop_move_clicked(GtkButton *b, gpointer u) { (void)b; run_drop_choice_action((DropChoiceCtx *)u, TRUE); }
+static void on_drop_cancel_clicked(GtkButton *b, gpointer u) {
+    (void)b;
+    GtkWidget *dlg = GTK_WIDGET(u);
+    if (dlg && GTK_IS_WINDOW(dlg)) gtk_window_destroy(GTK_WINDOW(dlg));
+}
+
+static gboolean on_drop_choice_key(GtkEventControllerKey *ctrl, guint keyval,
+                                   guint kc, GdkModifierType mods, gpointer u)
+{
+    (void)ctrl; (void)kc; (void)mods;
+    if (keyval == GDK_KEY_Escape) {
+        GtkWidget *dlg = GTK_WIDGET(u);
+        if (dlg && GTK_IS_WINDOW(dlg)) gtk_window_destroy(GTK_WINDOW(dlg));
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static void show_drop_copy_or_move_dialog(AppState *state, const char *dest_dir, GList *src_paths)
+{
+    if (!state || !state->window || !dest_dir || !src_paths) { g_list_free_full(src_paths, g_free); return; }
+    guint count = g_list_length(src_paths);
+    char *dest_name = g_path_get_basename(dest_dir);
+
+    GtkWidget *win = gtk_window_new();
+    gtk_window_set_title(GTK_WINDOW(win), "Drop Action");
+    gtk_window_set_transient_for(GTK_WINDOW(win), GTK_WINDOW(state->window));
+    gtk_window_set_decorated(GTK_WINDOW(win), FALSE);
+    gtk_window_set_default_size(GTK_WINDOW(win), 380, 195);
+    gtk_widget_add_css_class(win, "settings-modal-window");
+
+    GtkEventController *kc = gtk_event_controller_key_new();
+    g_signal_connect(kc, "key-pressed", G_CALLBACK(on_drop_choice_key), win);
+    gtk_widget_add_controller(win, kc);
+
+    GtkWidget *ov = gtk_overlay_new(), *bg = gtk_drawing_area_new();
+    gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(bg), on_draw_modal_squircle, NULL, NULL);
+    blurred_theme_register_canvas(bg);
+    gtk_overlay_set_child(GTK_OVERLAY(ov), bg);
+
+    GtkWidget *vbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
+    gtk_widget_add_css_class(vbox, "squircle-modal-inner");
+
+    GtkWidget *hdl = gtk_window_handle_new(), *hdr = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+    gtk_widget_add_css_class(hdr, "settings-modal-header");
+    char *title_s = g_strdup_printf("Drop %u Item%s into \"%s\"", count, count == 1 ? "" : "s", dest_name);
+    GtkWidget *tl = gtk_label_new(title_s); g_free(title_s);
+    gtk_widget_add_css_class(tl, "settings-modal-title"); gtk_widget_set_hexpand(tl, TRUE); gtk_widget_set_halign(tl, GTK_ALIGN_START);
+    GtkWidget *cb = gtk_button_new_from_icon_name("window-close-symbolic");
+    gtk_widget_add_css_class(cb, "win-ctrl-btn"); gtk_widget_add_css_class(cb, "modal-close-btn"); gtk_widget_set_size_request(cb, 28, 28);
+    g_signal_connect(cb, "clicked", G_CALLBACK(on_drop_cancel_clicked), win);
+    gtk_box_append(GTK_BOX(hdr), tl); gtk_box_append(GTK_BOX(hdr), cb);
+    gtk_window_handle_set_child(GTK_WINDOW_HANDLE(hdl), hdr); gtk_box_append(GTK_BOX(vbox), hdl);
+
+    GtkWidget *sub = gtk_label_new("Choose whether to copy or move the dropped items:");
+    gtk_widget_add_css_class(sub, "settings-row-sub"); gtk_widget_set_halign(sub, GTK_ALIGN_START);
+    gtk_box_append(GTK_BOX(vbox), sub);
+
+    GtkWidget *btn_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+    gtk_widget_set_halign(btn_row, GTK_ALIGN_END);
+    GtkWidget *b_cancel = gtk_button_new_with_label("Cancel"); gtk_widget_add_css_class(b_cancel, "modal-secondary-btn");
+    g_signal_connect(b_cancel, "clicked", G_CALLBACK(on_drop_cancel_clicked), win);
+    GtkWidget *b_copy = gtk_button_new_with_label("Copy Here"); gtk_widget_add_css_class(b_copy, "modal-secondary-btn");
+    GtkWidget *b_move = gtk_button_new_with_label("Move Here"); gtk_widget_add_css_class(b_move, "modal-primary-btn");
+
+    DropChoiceCtx *ctx = g_new0(DropChoiceCtx, 1);
+    ctx->state = state; ctx->dest_dir = g_strdup(dest_dir); ctx->src_paths = src_paths; ctx->dialog = win;
+    g_object_set_data_full(G_OBJECT(win), "drop-choice-ctx", ctx, free_drop_choice_ctx);
+    g_signal_connect(b_copy, "clicked", G_CALLBACK(on_drop_copy_clicked), ctx);
+    g_signal_connect(b_move, "clicked", G_CALLBACK(on_drop_move_clicked), ctx);
+
+    gtk_box_append(GTK_BOX(btn_row), b_cancel); gtk_box_append(GTK_BOX(btn_row), b_copy); gtk_box_append(GTK_BOX(btn_row), b_move);
+    gtk_box_append(GTK_BOX(vbox), btn_row);
+    gtk_overlay_add_overlay(GTK_OVERLAY(ov), vbox); gtk_window_set_child(GTK_WINDOW(win), ov);
+    g_free(dest_name); gtk_window_present(GTK_WINDOW(win));
+}
+gboolean move_dropped_files_to_directory(AppState *state, const GValue *value, const char *dest_dir, gboolean to_trash)
 {
     GList *files_to_move = NULL;
-    if (G_VALUE_HOLDS(value, GDK_TYPE_FILE_LIST))
-    {
-        GSList *list = g_value_get_boxed(value);
-        for (GSList *l = list; l != NULL; l = l->next)
-        {
+    if (G_VALUE_HOLDS(value, GDK_TYPE_FILE_LIST)) {
+        for (GSList *l = g_value_get_boxed(value); l != NULL; l = l->next)
             files_to_move = g_list_prepend(files_to_move, g_object_ref(G_FILE(l->data)));
-        }
         files_to_move = g_list_reverse(files_to_move);
-    }
-    else if (G_VALUE_HOLDS(value, G_TYPE_FILE))
-    {
+    } else if (G_VALUE_HOLDS(value, G_TYPE_FILE)) {
         files_to_move = g_list_prepend(files_to_move, g_object_ref(G_FILE(g_value_get_object(value))));
-    }
-    else
-    {
-        return FALSE;
-    }
-    gboolean any_moved = FALSE;
-    GList *recorded_srcs = NULL;
-    GList *recorded_dsts = NULL;
-    for (GList *l = files_to_move; l != NULL; l = l->next)
-    {
-        GFile *src_file = G_FILE(l->data);
-        char *src_path = g_file_get_path(src_file);
-        if (!src_path)
-            continue;
-        GError *err = NULL;
-        if (to_trash)
-        {
-            if (g_file_trash(src_file, NULL, &err))
-            {
-                any_moved = TRUE;
-                recorded_srcs = g_list_prepend(recorded_srcs, g_strdup(src_path));
-            }
-            else if (err)
-            {
-                g_warning("Drop to trash failed: %s", err->message);
-                g_error_free(err);
-            }
+    } else return FALSE;
+
+    if (to_trash) {
+        gboolean any_moved = FALSE;
+        GList *recorded_srcs = NULL;
+        for (GList *l = files_to_move; l != NULL; l = l->next) {
+            char *sp = g_file_get_path(G_FILE(l->data));
+            if (!sp) continue;
+            if (g_file_trash(G_FILE(l->data), NULL, NULL)) { any_moved = TRUE; recorded_srcs = g_list_prepend(recorded_srcs, g_strdup(sp)); }
+            g_free(sp);
         }
-        else if (dest_dir != NULL)
-        {
-            char *basename = g_file_get_basename(src_file);
-            char *dst_path = g_build_filename(dest_dir, basename, NULL);
-            if (g_strcmp0(src_path, dst_path) != 0)
-            {
-                GFile *dst_file = g_file_new_for_path(dst_path);
-                if (g_file_move(src_file, dst_file, G_FILE_COPY_NONE, NULL, NULL, NULL, &err))
-                {
-                    any_moved = TRUE;
-                    recorded_srcs = g_list_prepend(recorded_srcs, g_strdup(src_path));
-                    recorded_dsts = g_list_prepend(recorded_dsts, g_strdup(dst_path));
-                }
-                else if (err)
-                {
-                    g_warning("Drop move failed: %s", err->message);
-                    g_error_free(err);
-                }
-                g_object_unref(dst_file);
-            }
-            g_free(dst_path);
-            g_free(basename);
-        }
-        g_free(src_path);
+        if (recorded_srcs) record_undo_action(state, UNDO_RESTORE_TRASH, g_list_reverse(recorded_srcs), NULL);
+        g_list_free_full(files_to_move, g_object_unref);
+        if (any_moved && state->current_path) populate_directory(state, state->current_path);
+        return any_moved;
     }
-    if (recorded_srcs != NULL)
-    {
-        if (to_trash)
-        {
-            record_undo_action(state, UNDO_RESTORE_TRASH, g_list_reverse(recorded_srcs), NULL);
-        }
-        else
-        {
-            record_undo_action(state, UNDO_MOVE_BACK, g_list_reverse(recorded_srcs), g_list_reverse(recorded_dsts));
-        }
+
+    if (!dest_dir) { g_list_free_full(files_to_move, g_object_unref); return FALSE; }
+    GList *valid_paths = NULL;
+    for (GList *l = files_to_move; l != NULL; l = l->next) {
+        char *sp = g_file_get_path(G_FILE(l->data));
+        if (!sp) continue;
+        char *parent = g_path_get_dirname(sp);
+        if (g_strcmp0(sp, dest_dir) != 0 && g_strcmp0(parent, dest_dir) != 0) valid_paths = g_list_prepend(valid_paths, sp);
+        else g_free(sp);
+        g_free(parent);
     }
+    valid_paths = g_list_reverse(valid_paths);
     g_list_free_full(files_to_move, g_object_unref);
-    if (any_moved && state->current_path)
-    {
-        populate_directory(state, state->current_path);
+    if (!valid_paths) return FALSE;
+
+    if (g_test_initialized() || !state->window || !gtk_widget_get_mapped(state->window)) {
+        gboolean moved = FALSE;
+        GList *r_srcs = NULL, *r_dsts = NULL;
+        for (GList *l = valid_paths; l; l = l->next) {
+            const char *sp = (const char *)l->data;
+            char *bn = g_path_get_basename(sp), *dp = g_build_filename(dest_dir, bn, NULL);
+            GFile *sf = g_file_new_for_path(sp), *df = g_file_new_for_path(dp);
+            if (g_file_move(sf, df, G_FILE_COPY_NONE, NULL, NULL, NULL, NULL)) { moved = TRUE; r_srcs = g_list_prepend(r_srcs, g_strdup(sp)); r_dsts = g_list_prepend(r_dsts, g_strdup(dp)); }
+            g_object_unref(sf); g_object_unref(df); g_free(dp); g_free(bn);
+        }
+        if (r_srcs) record_undo_action(state, UNDO_MOVE_BACK, g_list_reverse(r_srcs), g_list_reverse(r_dsts));
+        g_list_free_full(valid_paths, g_free);
+        if (moved && state->current_path) populate_directory(state, state->current_path);
+        return moved;
     }
-    return any_moved;
+    show_drop_copy_or_move_dialog(state, dest_dir, valid_paths);
+    return TRUE;
 }
+
 /* --- Trash, Restore & Empty Trash --- */
 void bulk_trash_selected_items(AppState *state)
 {

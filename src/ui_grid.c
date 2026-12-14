@@ -432,9 +432,13 @@ static void on_drag_begin(GtkGestureDrag *gesture, double start_x, double start_
     }
     GdkModifierType mods = gtk_event_controller_get_current_event_state(GTK_EVENT_CONTROLLER(gesture));
     state->sel_additive = ((mods & GDK_SHIFT_MASK) != 0);
+    GtkAdjustment *vadj = state->scrolled ? gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(state->scrolled)) : NULL;
     state->is_selecting = TRUE;
     state->sel_start_x = start_x;
     state->sel_start_y = start_y;
+    state->sel_cur_x = start_x;
+    state->sel_cur_y = start_y;
+    state->sel_start_scroll_y = vadj ? gtk_adjustment_get_value(vadj) : 0.0;
 
     g_clear_pointer(&state->sel_base_paths, g_hash_table_destroy);
     if (state->sel_additive) {
@@ -453,22 +457,38 @@ static void on_drag_begin(GtkGestureDrag *gesture, double start_x, double start_
     gtk_widget_set_visible(state->selection_box, TRUE);
 }
 
-static void on_drag_update(GtkGestureDrag *gesture, double offset_x, double offset_y, gpointer user_data)
+static gboolean on_drag_edge_scroll_tick(gpointer user_data);
+static void stop_drag_edge_scroll(AppState *state);
+
+static gboolean on_drag_edge_scroll_tick(gpointer user_data);
+static void stop_drag_edge_scroll(AppState *state);
+
+static void refresh_rubberband_selection(AppState *state)
 {
-    (void)gesture;
-    AppState *state = (AppState *)user_data;
-    if (!state->is_selecting) return;
-    double rx = (offset_x >= 0) ? state->sel_start_x : (state->sel_start_x + offset_x);
-    double ry = (offset_y >= 0) ? state->sel_start_y : (state->sel_start_y + offset_y);
-    double rw = fabs(offset_x), rh = fabs(offset_y);
-    if (rx < 0) { rw += rx; rx = 0; }
-    if (ry < 0) { rh += ry; ry = 0; }
+    if (!state || !state->is_selecting) return;
+    GtkAdjustment *vadj = state->scrolled ? gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(state->scrolled)) : NULL;
+    double cur_scroll = vadj ? gtk_adjustment_get_value(vadj) : 0.0;
+    double scroll_delta = cur_scroll - state->sel_start_scroll_y;
 
-    gtk_widget_set_margin_start(state->selection_box, (int)rx);
-    gtk_widget_set_margin_top(state->selection_box, (int)ry);
-    gtk_widget_set_size_request(state->selection_box, (int)rw, (int)rh);
+    /* Start Y shifted by how much the viewport scrolled since drag_begin */
+    double adj_start_y = state->sel_start_y - scroll_delta;
+    double x1 = MIN(state->sel_start_x, state->sel_cur_x);
+    double x2 = MAX(state->sel_start_x, state->sel_cur_x);
+    double y1 = MIN(adj_start_y, state->sel_cur_y);
+    double y2 = MAX(adj_start_y, state->sel_cur_y);
 
-    graphene_rect_t sel_rect = GRAPHENE_RECT_INIT((float)rx, (float)ry, (float)rw, (float)rh);
+    int ov_w = gtk_widget_get_width(state->grid_overlay);
+    int ov_h = gtk_widget_get_height(state->grid_overlay);
+    double vis_x1 = CLAMP(x1, 0.0, (double)ov_w);
+    double vis_y1 = CLAMP(y1, 0.0, (double)ov_h);
+    double vis_x2 = CLAMP(x2, 0.0, (double)ov_w);
+    double vis_y2 = CLAMP(y2, 0.0, (double)ov_h);
+
+    gtk_widget_set_margin_start(state->selection_box, (int)vis_x1);
+    gtk_widget_set_margin_top(state->selection_box, (int)vis_y1);
+    gtk_widget_set_size_request(state->selection_box, MAX(1, (int)(vis_x2 - vis_x1)), MAX(1, (int)(vis_y2 - vis_y1)));
+
+    graphene_rect_t sel_rect = GRAPHENE_RECT_INIT((float)x1, (float)y1, (float)MAX(1.0, x2 - x1), (float)MAX(1.0, y2 - y1));
     for (GtkWidget *c = gtk_widget_get_first_child(state->flowbox); c; c = gtk_widget_get_next_sibling(c)) {
         GtkWidget *btn = gtk_flow_box_child_get_child(GTK_FLOW_BOX_CHILD(c));
         if (!btn) continue;
@@ -484,6 +504,35 @@ static void on_drag_update(GtkGestureDrag *gesture, double offset_x, double offs
     update_status_bar(state);
 }
 
+static void on_drag_update(GtkGestureDrag *gesture, double offset_x, double offset_y, gpointer user_data)
+{
+    (void)gesture;
+    AppState *state = (AppState *)user_data;
+    if (!state->is_selecting) return;
+    state->sel_cur_x = state->sel_start_x + offset_x;
+    state->sel_cur_y = state->sel_start_y + offset_y;
+
+    /* Auto-scroll smoothly when dragging rubberband near top or bottom edge */
+    if (state->scrolled) {
+        int h = gtk_widget_get_height(state->scrolled);
+        const double edge_zone = 48.0;
+        if (state->sel_cur_y < edge_zone) {
+            double ratio = CLAMP(1.0 - (state->sel_cur_y / edge_zone), 0.0, 1.5);
+            state->drag_scroll_speed = -(5.0 + 18.0 * ratio);
+            if (state->drag_scroll_timer_id == 0)
+                state->drag_scroll_timer_id = g_timeout_add(16, on_drag_edge_scroll_tick, state);
+        } else if (state->sel_cur_y > (double)h - edge_zone) {
+            double ratio = CLAMP((state->sel_cur_y - ((double)h - edge_zone)) / edge_zone, 0.0, 1.5);
+            state->drag_scroll_speed = 5.0 + 18.0 * ratio;
+            if (state->drag_scroll_timer_id == 0)
+                state->drag_scroll_timer_id = g_timeout_add(16, on_drag_edge_scroll_tick, state);
+        } else {
+            stop_drag_edge_scroll(state);
+        }
+    }
+    refresh_rubberband_selection(state);
+}
+
 static void on_drag_end(GtkGestureDrag *gesture, double offset_x, double offset_y, gpointer user_data)
 {
     (void)gesture; (void)offset_x; (void)offset_y;
@@ -491,6 +540,7 @@ static void on_drag_end(GtkGestureDrag *gesture, double offset_x, double offset_
     if (!state->is_selecting) return;
     state->is_selecting = FALSE;
     state->sel_additive = FALSE;
+    stop_drag_edge_scroll(state);
     g_clear_pointer(&state->sel_base_paths, g_hash_table_destroy);
     gtk_widget_set_visible(state->selection_box, FALSE);
     update_status_bar(state);
@@ -870,6 +920,7 @@ static gboolean on_drag_edge_scroll_tick(gpointer user_data)
     double page = gtk_adjustment_get_page_size(vadj);
     double next_val = CLAMP(val + state->drag_scroll_speed, 0.0, MAX(0.0, upper - page));
     gtk_adjustment_set_value(vadj, next_val);
+    if (state->is_selecting) refresh_rubberband_selection(state);
     return G_SOURCE_CONTINUE;
 }
 

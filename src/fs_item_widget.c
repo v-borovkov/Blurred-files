@@ -55,6 +55,29 @@ static void open_item_action(ItemData *id)
         return;
     }
 
+    if (g_file_test(id->full_path, G_FILE_TEST_IS_EXECUTABLE))
+    {
+        GFile *ef = g_file_new_for_path(id->full_path);
+        GFileInfo *efi = g_file_query_info(ef, "standard::content-type", G_FILE_QUERY_INFO_NONE, NULL, NULL);
+        const char *ct = efi ? g_file_info_get_content_type(efi) : NULL;
+        gboolean is_bin_or_script = (ct && (g_strcmp0(ct, "application/x-executable") == 0 ||
+                                            g_strcmp0(ct, "application/x-sharedlib") == 0 ||
+                                            g_strcmp0(ct, "application/x-pie-executable") == 0 ||
+                                            g_strcmp0(ct, "application/x-shellscript") == 0 ||
+                                            g_strcmp0(ct, "application/vnd.appimage") == 0 ||
+                                            g_str_has_suffix(id->full_path, ".AppImage") ||
+                                            g_str_has_suffix(id->full_path, ".run")));
+        if (efi) g_object_unref(efi);
+        g_object_unref(ef);
+        if (is_bin_or_script) {
+            char *cwd = g_path_get_dirname(id->full_path);
+            const char *argv[] = {id->full_path, NULL};
+            g_spawn_async(cwd, (char **)argv, NULL, G_SPAWN_DEFAULT, NULL, NULL, NULL, NULL);
+            g_free(cwd);
+            return;
+        }
+    }
+
     char *uri = g_filename_to_uri(id->full_path, NULL, NULL);
     GError *err = NULL;
 

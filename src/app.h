@@ -100,6 +100,7 @@ typedef struct
 
     /* View, Sort & Settings state */
     gboolean is_desktop_mode;
+    gboolean is_recent_view;
     gboolean is_portal_chooser;
     gboolean hide_desktop_icons;
     gboolean is_list_view;
@@ -118,6 +119,9 @@ typedef struct
     gboolean sel_additive;
     double sel_start_x;
     double sel_start_y;
+    double sel_start_scroll_y;
+    double sel_cur_x;
+    double sel_cur_y;
     GHashTable *sel_base_paths;
 
     /* Drag-to-edge auto-scroll state */
@@ -131,6 +135,7 @@ void on_draw_modal_squircle(GtkDrawingArea *area, cairo_t *cr, int width, int he
 
 /* fs_nav.c */
 void navigate_to_path(AppState *state, const char *path, gboolean record_history);
+void navigate_to_recent(AppState *state);
 void populate_directory(AppState *state, const char *path);
 void on_back_clicked(GtkButton *btn, gpointer user_data);
 void on_fwd_clicked(GtkButton *btn, gpointer user_data);

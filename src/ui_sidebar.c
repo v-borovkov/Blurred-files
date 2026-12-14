@@ -162,6 +162,11 @@ static void on_sidebar_item_clicked(GtkButton *btn, gpointer user_data)
 
     if (sbd->target_path)
     {
+        if (g_strcmp0(sbd->target_path, "__RECENT__") == 0)
+        {
+            navigate_to_recent(sbd->state);
+            return;
+        }
         if (g_file_test(sbd->target_path, G_FILE_TEST_IS_DIR))
         {
             navigate_to_path(sbd->state, sbd->target_path, TRUE);
@@ -417,7 +422,7 @@ static GtkWidget *create_sidebar_place_button(AppState *state,
     g_signal_connect(rclick, "pressed", G_CALLBACK(on_sidebar_item_right_clicked), sbd);
     gtk_widget_add_controller(btn, GTK_EVENT_CONTROLLER(rclick));
 
-    if (target_path)
+    if (target_path && g_strcmp0(target_path, "__RECENT__") != 0)
     {
         GType drop_types[] = {GDK_TYPE_FILE_LIST, G_TYPE_FILE};
         GtkDropTarget *drop_tgt = gtk_drop_target_new(G_TYPE_INVALID, GDK_ACTION_MOVE | GDK_ACTION_COPY);
@@ -442,7 +447,10 @@ void update_sidebar_active_highlight(AppState *state)
          child = gtk_widget_get_next_sibling(child))
     {
         const char *btn_path = g_object_get_data(G_OBJECT(child), "sidebar-path");
-        if (btn_path && g_strcmp0(btn_path, state->current_path) == 0)
+        gboolean match = state->is_recent_view
+            ? (g_strcmp0(btn_path, "__RECENT__") == 0)
+            : (btn_path && g_strcmp0(btn_path, state->current_path) == 0);
+        if (match)
         {
             gtk_widget_add_css_class(child, "active");
         }
@@ -465,6 +473,8 @@ void rebuild_sidebar_places(AppState *state)
     const char *home_dir = g_get_home_dir();
     gtk_box_append(GTK_BOX(state->sidebar_places_box),
                    create_sidebar_place_button(state, "Home", "user-home-symbolic", NULL, home_dir, NULL, NULL));
+    gtk_box_append(GTK_BOX(state->sidebar_places_box),
+                   create_sidebar_place_button(state, "Recent", "document-open-recent-symbolic", NULL, "__RECENT__", NULL, NULL));
     const struct
     {
         GUserDirectory dir_enum;
